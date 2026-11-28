@@ -5,6 +5,7 @@
 #include "CVehicle.h"
 #include "CWeapon.h"
 #include "eWeaponType.h"
+#include "Log.h"
 // CGame.h intentionally not included: CGame::currArea is not safe on this
 // build (see GameAddrs.h and LocalPlayer.h) and nothing else here needs it.
 
@@ -82,6 +83,67 @@ int WeaponSlotFor(eWeaponType weaponType) {
             return 12;
         default:
             return -1;
+    }
+}
+
+// Fix (2026-11-28): the model that must be streamed in before GiveWeapon()
+// below writes the weapon into the player's inventory - see GameAddrs.h's
+// "THE INVISIBLE VEHICLE/WEAPON FIX" comment for the root-cause writeup
+// (GiveWeapon never calls any native function, so nothing else ever requests
+// this model either). These are GTA San Andreas's own public, stable model
+// IDs (plugin-sdk/gta-reversed eModelID.h) - game-content data, not a
+// reverse-engineered address, same category as WeaponSlotFor's table above.
+// Returns -1 for a weapon with no separate held/pickup model (fists, and the
+// satchel-charge detonator, which doesn't change what the player visibly
+// holds) - RequestAndWaitForModel is simply skipped for those.
+int WeaponModelFor(eWeaponType weaponType) {
+    switch (weaponType) {
+        case WEAPONTYPE_UNARMED:       return -1;
+        case WEAPONTYPE_BRASSKNUCKLE:  return 331; // MODEL_BRASSKNUCKLE
+        case WEAPONTYPE_GOLFCLUB:      return 333; // MODEL_GOLFCLUB
+        case WEAPONTYPE_NIGHTSTICK:    return 334; // MODEL_NITESTICK
+        case WEAPONTYPE_KNIFE:         return 335; // MODEL_KNIFECUR
+        case WEAPONTYPE_BASEBALLBAT:   return 336; // MODEL_BAT
+        case WEAPONTYPE_SHOVEL:        return 337; // MODEL_SHOVEL
+        case WEAPONTYPE_POOLCUE:       return 338; // MODEL_POOLCUE
+        case WEAPONTYPE_KATANA:        return 339; // MODEL_KATANA
+        case WEAPONTYPE_CHAINSAW:      return 341; // MODEL_CHNSAW
+        case WEAPONTYPE_DILDO1:        return 321; // MODEL_GUN_DILDO1
+        case WEAPONTYPE_DILDO2:        return 322; // MODEL_GUN_DILDO2
+        case WEAPONTYPE_VIBE1:         return 323; // MODEL_GUN_VIBE1
+        case WEAPONTYPE_VIBE2:         return 324; // MODEL_GUN_VIBE2
+        case WEAPONTYPE_FLOWERS:       return 325; // MODEL_FLOWERA
+        case WEAPONTYPE_CANE:          return 326; // MODEL_GUN_CANE
+        case WEAPONTYPE_PISTOL:        return 346; // MODEL_COLT45
+        case WEAPONTYPE_PISTOL_SILENCED: return 347; // MODEL_SILENCED
+        case WEAPONTYPE_DESERT_EAGLE:  return 348; // MODEL_DESERT_EAGLE
+        case WEAPONTYPE_SHOTGUN:       return 349; // MODEL_CHROMEGUN
+        case WEAPONTYPE_SAWNOFF:       return 350; // MODEL_SAWNOFF
+        case WEAPONTYPE_SPAS12:        return 351; // MODEL_SHOTGSPA
+        case WEAPONTYPE_MICRO_UZI:     return 352; // MODEL_MICRO_UZI
+        case WEAPONTYPE_MP5:           return 353; // MODEL_MP5LNG
+        case WEAPONTYPE_TEC9:          return 372; // MODEL_TEC9
+        case WEAPONTYPE_AK47:          return 355; // MODEL_AK47
+        case WEAPONTYPE_M4:            return 356; // MODEL_M4
+        case WEAPONTYPE_COUNTRYRIFLE:  return 357; // MODEL_CUNTGUN
+        case WEAPONTYPE_SNIPERRIFLE:   return 358; // MODEL_SNIPER
+        case WEAPONTYPE_RLAUNCHER:     return 359; // MODEL_ROCKETLA
+        case WEAPONTYPE_RLAUNCHER_HS:  return 360; // MODEL_HEATSEEK
+        case WEAPONTYPE_FTHROWER:      return 361; // MODEL_FLAME
+        case WEAPONTYPE_MINIGUN:       return 362; // MODEL_MINIGUN
+        case WEAPONTYPE_GRENADE:       return 342; // MODEL_GRENADE
+        case WEAPONTYPE_TEARGAS:       return 343; // MODEL_TEARGAS
+        case WEAPONTYPE_MOLOTOV:       return 344; // MODEL_MOLOTOV
+        case WEAPONTYPE_FREEFALL_BOMB: return -1;  // no distinct held model
+        case WEAPONTYPE_SATCHEL_CHARGE: return 363; // MODEL_SATCHEL
+        case WEAPONTYPE_DETONATOR:     return -1;  // no distinct held model
+        case WEAPONTYPE_SPRAYCAN:      return 365; // MODEL_SPRAYCAN
+        case WEAPONTYPE_EXTINGUISHER:  return 366; // MODEL_FIRE_EX
+        case WEAPONTYPE_CAMERA:        return 367; // MODEL_CAMERA
+        case WEAPONTYPE_NIGHTVISION:   return 368; // MODEL_NVGOGGLES
+        case WEAPONTYPE_INFRARED:      return 369; // MODEL_IRGOGGLES
+        case WEAPONTYPE_PARACHUTE:     return 371; // MODEL_GUN_PARA
+        default:                       return -1;
     }
 }
 
@@ -169,6 +231,21 @@ void LocalPlayer::ApplyDamage(float healthDelta, float armourDelta) {
 bool LocalPlayer::GiveWeapon(eWeaponType weaponType, uint32_t ammo) {
     const int slot = WeaponSlotFor(weaponType);
     if (slot < 0) return false;
+
+    // Fix (2026-11-28): request + wait for the weapon's hold/pickup model
+    // BEFORE writing it into the inventory - see GameAddrs.h's "THE
+    // INVISIBLE VEHICLE/WEAPON FIX" comment for the root-cause writeup. A
+    // timeout is logged, not treated as fatal (same reasoning as
+    // RemotePeds.cpp's vehicle spawn fix): the weapon is still given even if
+    // the model doesn't confirm loaded in time, same as before this fix,
+    // just with the failure now visible in the log instead of silent.
+    const int weaponModelId = WeaponModelFor(weaponType);
+    if (weaponModelId >= 0 && !RequestAndWaitForModel(weaponModelId)) {
+        log::Error("LocalPlayer::GiveWeapon: model %d did not report loaded "
+                   "in time for weapon type %d - continuing anyway, weapon "
+                   "may be invisible in hand", weaponModelId,
+                   static_cast<int>(weaponType));
+    }
 
     __try {
         CPlayerPed* ped = FindPlayerPed_RGL(-1);

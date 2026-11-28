@@ -245,6 +245,22 @@ CVehicle* RemotePedManager::SpawnVehicle(const proto::PlayerState& state) {
     // need a narrower fix scoped to just the pool-insert step inside
     // CreateCarForScript - not a blanket suspend-every-thread around the
     // whole call, since that call can block on streaming.
+    // Fix (2026-11-28): request + wait for the model BEFORE creating the
+    // vehicle - see GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment
+    // for the full root-cause writeup. Without this, CreateCarForScript_RGL
+    // silently takes its own internal "model not loaded" fallback branch and
+    // still returns a non-null vehicle pointer - the old symptom was never a
+    // crash or an error, just an invisible vehicle. A timeout here is not
+    // treated as fatal: we still attempt creation (same as before this fix),
+    // just with an error logged so a real streaming failure is visible
+    // instead of silently producing another invisible vehicle.
+    if (!RequestAndWaitForModel(state.vehicleModel)) {
+        log::Error("RemotePedManager: model %d did not report loaded in time "
+                   "before vehicle creation for player %u - continuing "
+                   "anyway, vehicle may be invisible",
+                   state.vehicleModel, state.playerId);
+    }
+
     veh = TryCreateCarForScript_RGL(state.vehicleModel,
                                     CVector(state.x, state.y, state.z),
                                     /*doMissionCleanup=*/0);
@@ -278,6 +294,16 @@ bool RemotePedManager::SpawnStandaloneVehicle(int32_t modelId, float x, float y,
     const float angle = static_cast<float>(index) * 2.39996323f; // golden-angle spacing
     const float offsetX = kSpawnRadius * std::cos(angle);
     const float offsetY = kSpawnRadius * std::sin(angle);
+
+    // Fix (2026-11-28): same request+wait as SpawnVehicle() above - see
+    // GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment. This is the
+    // path a store/shop purchase actually goes through, i.e. this is the fix
+    // for the originally-reported "buy a car, it's invisible" bug.
+    if (!RequestAndWaitForModel(modelId)) {
+        log::Error("RemotePedManager: model %d did not report loaded in time "
+                   "before standalone vehicle creation - continuing anyway, "
+                   "vehicle may be invisible", modelId);
+    }
 
     CVehicle* veh = TryCreateCarForScript_RGL(modelId, CVector(x + offsetX, y + offsetY, z),
                                                /*doMissionCleanup=*/0);

@@ -376,4 +376,185 @@ inline bool VerifyFindPlayerPedFingerprint() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// THE INVISIBLE VEHICLE/WEAPON FIX (found 2026-11-28, same session as the
+// deep-dive documented in docs/MEMORY.md's "deep-dive results on invisible
+// vehicle/weapon" entry).
+//
+// Root cause, now fully confirmed: CreateCarForScript_RGL (0x432000, above)
+// itself calls a HasModelLoaded-shaped check (see below) and, when the model
+// ISN'T loaded, takes a documented fallback branch that still returns a
+// vehicle pointer -- but one whose render data was never streamed in, which
+// is exactly "invisible". Normal game scripts/opcodes never hit this branch
+// because the SCM interpreter's own CREATE_CAR handler always does
+// `request_model` + poll `has_model_loaded` first. This project's direct
+// memory-write spawn path (SpawnVehicle/SpawnStandaloneVehicle/GiveWeapon)
+// never did that, which is the bug. Weapons have the identical problem for a
+// different reason: GiveWeapon() below never calls any native "give weapon"
+// function at all (see LocalPlayer.cpp), so nothing ever requests the
+// weapon's hold/pickup model either.
+//
+// CStreaming::HasModelLoaded-equivalent, found by chasing the ONE verified
+// call CreateCarForScript_RGL makes into the "virtualized" indirect-jump
+// layer (see docs/MEMORY.md): the call site `CALL gta_sa.exe+C5AF0` inside
+// CreateCarForScript_RGL's decompile (`cVar2 = FUN_004c5af0(param_1); if
+// (cVar2 == '\0') { /* fallback/placeholder path */ } else { /* real
+// CPool::New + constructor path */ }`) is that fallback-vs-real switch,
+// confirmed with a live Cheat Engine session on the user's own machine (not
+// guessed): the function is an 11-byte stub (`PUSH ESI; MOV ESI,[ESP+8]; JMP
+// dword ptr [indirect pointer]`) whose live-resolved target was read back
+// and decompiled, revealing a clean, ordinary function: reads the model-info
+// pointer for model id ESI from the game's model-info-pointer array, calls a
+// virtual method on it, and checks a state field (offset 0x3c on that
+// pointed-to object) against the value that means "fully loaded" -- the
+// EXACT semantics HasModelLoaded needs, independent of knowing that field's
+// real C++ name.
+constexpr std::uintptr_t kAddr_HasModelLoaded_RGL = 0x004C5AF0;
+
+// The full 11 bytes of this function (it really is this short - a thin
+// indirect-jump stub, see above), used the same way as every other
+// fingerprint here: refuse to call into this address if a future game update
+// has changed what is there.
+inline bool VerifyHasModelLoadedFingerprint() {
+    static const unsigned char kExpected[11] = {
+        0x56,                                      // PUSH ESI
+        0x8B, 0x74, 0x24, 0x08,                    // MOV ESI,[ESP+8] (modelId arg)
+        0xFF, 0x25, 0x24, 0x9B, 0x4B, 0x01          // JMP dword ptr [0x014B9B24] (indirect)
+    };
+
+    __try {
+        return std::memcmp(
+            reinterpret_cast<const void*>(kAddr_HasModelLoaded_RGL),
+            kExpected, sizeof(kExpected)) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// CStreaming::RequestModel(int32 modelId, int32 streamingFlags), found via
+// gta-reversed (github.com/gta-reversed/gta-reversed-modern,
+// source/game_sa/Streaming.cpp: `RH_ScopedInstall(RequestModel, 0x4087E0);`,
+// 1.0 US address). That 1.0 US address itself is NOT directly callable here
+// (same "jump-threaded"/junk-prologue obfuscation as everywhere else in this
+// RGL build - 0x4087E0 in our binary disassembles to an unrelated
+// loop-counter tail, not a function entry), so the real entry was located the
+// same way CreateCarForScript_RGL's exact boundary was found earlier
+// (disassemble forward past the junk/RET/NOP padding to the next clean
+// prologue) and confirmed independently by argument-marshalling, not by
+// trusting the 1.0 US number:
+//   PUSH EBX; MOV EBX,[ESP+0xC]   -> EBX = arg2 (streamingFlags)
+//   PUSH EBP; MOV EBP,[ESP+0xC]   -> EBP = arg1 (modelId)         (after both
+//                                      pushes, [ESP+0xC] is the original
+//                                      [ESP+4], i.e. the FIRST stack arg)
+//   PUSH ESI; PUSH EDI
+//   LEA EDI,[EBP+EBP*4]; SHL EDI,2  -> EDI = modelId * 20
+//   JMP dword ptr [indirect pointer]  (continues into the same
+//                                      virtualized-dispatch layer as
+//                                      everything else in this build)
+// The "* 20" is the tell: gta-reversed's CStreaming::ms_aInfoForModel is
+// `std::array<CStreamingInfo, 26316>` and CStreamingInfo is a 20-byte struct
+// (StreamingInfo.h) - i.e. this is unmistakably "index the per-model
+// streaming-info array by modelId", exactly RequestModel's job, with the two
+// arguments landing in exactly the (modelId, flags) order gta-reversed's
+// signature says they should.
+//
+// Cross-checked against real, working game code, not just structural
+// inference: gta-reversed's own Cheat.cpp uses the EXACT pattern this project
+// now uses too -
+//   CStreaming::RequestModel(MODEL_KATANA, STREAMING_GAME_REQUIRED);
+//   CStreaming::LoadAllRequestedModels(false);
+//   player->GiveWeapon(WEAPON_KATANA, 0, true);
+// - for the katana/parachute cheats, i.e. this is the game's own, intended
+// recipe for "make a model usable right now," not a workaround invented for
+// this project. RequestAndWaitForModel() below reimplements the same intent
+// (request, then block until ready) as a poll loop against
+// HasModelLoaded_RGL instead of calling LoadAllRequestedModels directly,
+// because LoadAllRequestedModels's own real-entry address was NOT
+// independently re-derived/fingerprinted the way this one was (the 1.0 US
+// address landed on a suspicious `MOV ES,...` segment-register instruction in
+// this binary, a strong sign of the same junk-prologue shift seen elsewhere,
+// but time ran out verifying exactly where the real entry is) - polling the
+// already-fully-verified HasModelLoaded_RGL is the safe subset of the same
+// idea.
+constexpr std::uintptr_t kAddr_RequestModel_RGL = 0x00408810;
+
+// The first 25 bytes of the verified RequestModel entry point (the
+// argument-marshalling prologue + indirect dispatch jump), used the same way
+// as every other fingerprint here.
+inline bool VerifyRequestModelFingerprint() {
+    static const unsigned char kExpected[25] = {
+        0x53,                                      // PUSH EBX
+        0x8B, 0x5C, 0x24, 0x0C,                    // MOV EBX,[ESP+0xC] (flags arg)
+        0x55,                                      // PUSH EBP
+        0x8B, 0x6C, 0x24, 0x0C,                    // MOV EBP,[ESP+0xC] (modelId arg)
+        0x56,                                      // PUSH ESI
+        0x57,                                      // PUSH EDI
+        0x8D, 0x7C, 0xAD, 0x00,                    // LEA EDI,[EBP+EBP*4]
+        0xC1, 0xE7, 0x02,                          // SHL EDI,2 (EDI = modelId*20)
+        0xFF, 0x25, 0x10, 0x9B, 0x4B, 0x01          // JMP dword ptr [0x014B9B10] (indirect)
+    };
+
+    __try {
+        return std::memcmp(
+            reinterpret_cast<const void*>(kAddr_RequestModel_RGL),
+            kExpected, sizeof(kExpected)) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// STREAMING_GAME_REQUIRED (gta-reversed StreamingInfo.h eStreamingFlags).
+// Public, stable game-content flag value (not a reverse-engineered address),
+// same category as the weapon model IDs in LocalPlayer.cpp. Chosen (rather
+// than STREAMING_DEFAULT = 0) to match the real game's own cheat-code idiom
+// exactly (see the long comment above) - it marks the request as "needed by
+// the game/session", which keeps the model from being evicted again the
+// instant it's used, the same guarantee a script's own 0247 request gets.
+constexpr int kStreamingGameRequired = 0x2;
+
+// Request a model and block (polling HasModelLoaded_RGL, NOT suspending any
+// other thread - see RemotePeds.cpp's SpawnVehicle for why suspending threads
+// around anything that needs CStreaming to keep running is a deadlock, not a
+// safety improvement) until it reports loaded, or until timeoutMs elapses.
+// Returns true if the model was confirmed loaded before giving up.
+//
+// This is deliberately called BEFORE CreateCarForScript_RGL / the direct
+// weapon-slot write, never instead of them - it only makes sure the asset is
+// actually resident first, exactly as a normal game script's
+// 0247/0248 opcode pair would, so the native creation path takes its real
+// (not fallback/placeholder) branch.
+inline bool RequestAndWaitForModel(int modelId, unsigned timeoutMs = 2000) {
+    if (!VerifyRequestModelFingerprint() || !VerifyHasModelLoadedFingerprint()) {
+        return false;
+    }
+
+    using RequestModelFn   = void(__cdecl*)(int, int);
+    using HasModelLoadedFn = unsigned char(__cdecl*)(int);
+
+    auto requestFn    = reinterpret_cast<RequestModelFn>(kAddr_RequestModel_RGL);
+    auto hasLoadedFn   = reinterpret_cast<HasModelLoadedFn>(kAddr_HasModelLoaded_RGL);
+
+    __try {
+        requestFn(modelId, kStreamingGameRequired);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    const DWORD start = GetTickCount();
+    for (;;) {
+        bool loaded = false;
+        __try {
+            loaded = hasLoadedFn(modelId) != 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        if (loaded) return true;
+
+        if (GetTickCount() - start >= timeoutMs) {
+            return false; // Gave up - caller decides whether to proceed anyway.
+        }
+        Sleep(5); // Let the game's own streaming thread make progress.
+    }
+}
+
 } // namespace ao
