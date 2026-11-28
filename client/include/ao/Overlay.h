@@ -6,18 +6,29 @@
 #include <utility>
 #include <vector>
 
+struct HDC__; // forward-declare HDC's pointee so this header stays windows.h-free
+using HDC = HDC__*;
+
 namespace ao {
 
-// A lightweight, always-on-top overlay window, independent of the game's own
-// renderer. We have no verified hook into the game's drawing code on this
-// RGL build (see DebugOverlay.h/.cpp - it needs drawingEvent, which isn't
-// found yet), so this uses plain Win32 + GDI on its own thread instead. It
-// works regardless of whether a drawingEvent address is ever found, and
-// needs zero game-engine addresses.
+// Fix (2026-11-28): this used to be its own always-on-top Win32 window,
+// drawn entirely outside the game's renderer. That worked in windowed mode,
+// but the user runs the game in real exclusive fullscreen - a DirectX
+// exclusive-fullscreen surface owns the entire display and does not
+// composite with ANY other window, however WS_EX_TOPMOST it is, so the old
+// window was always invisible (not a z-order bug, a fundamental fullscreen
+// limitation). The fix is ao::D3DHook (D3DHook.h/.cpp): it hooks
+// IDirect3DDevice9::EndScene itself (a generic, engine-independent Win32
+// technique - no GTA-specific address needed at all, unlike everything in
+// GameAddrs.h) and calls RenderFrame() below once per frame, drawing with
+// plain GDI directly onto the game's own back buffer via
+// IDirect3DSurface9::GetDC. This class now ONLY owns the overlay's data
+// (status/players/chat) and keyboard handling (still polled globally with
+// GetAsyncKeyState, unrelated to any window) - Start()/Stop() just run that
+// keyboard-polling thread; there is no window anymore.
 //
-// Controls (polled globally with GetAsyncKeyState, since the window itself
-// is WS_EX_TRANSPARENT/no-activate and deliberately never takes keyboard
-// focus away from the game):
+// Controls (polled globally with GetAsyncKeyState, same as before - this
+// never took or needed keyboard focus):
 //   F10     - show/hide the panel
 //   T       - open the chat input line
 //   Enter   - send the typed line (sent via the callback set with
@@ -34,10 +45,9 @@ public:
     Overlay(const Overlay&) = delete;
     Overlay& operator=(const Overlay&) = delete;
 
-    // Spawns the window + its message-loop thread. Safe to call only once.
-    // Never fatal if it fails for some reason (missing desktop, etc.) - it
-    // logs and the overlay is simply never visible; nothing else in the
-    // plugin depends on it.
+    // Spawns the keyboard-polling thread. Safe to call only once. Never
+    // fatal if it fails for some reason - it logs and the overlay is simply
+    // never interactive; nothing else in the plugin depends on it.
     void Start();
     void Stop();
 
@@ -49,6 +59,15 @@ public:
     // Invoked on the overlay's own thread when the user presses Enter with a
     // non-empty typed line. Set this before Start().
     void SetSendCallback(std::function<void(const std::string&)> cb);
+
+    // Draws the HUD (status/players/chat/input line) onto an already-selected
+    // GDI device context, 'width' x 'height' in size, at a small fixed inset
+    // from its top-left corner. Called by D3DHook once per frame, from
+    // inside the game's own EndScene - see D3DHook.cpp. Thread-safe the same
+    // way the Set*/Add* methods above are (takes the same internal lock).
+    // Does nothing (returns immediately) if the panel is currently hidden
+    // (F10).
+    void RenderFrame(HDC hdc, int width, int height);
 
     // Implementation detail (Pimpl), public only so the free functions that
     // implement the window thread in Overlay.cpp can name the type - nothing

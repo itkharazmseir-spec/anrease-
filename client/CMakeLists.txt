@@ -17,13 +17,15 @@ add_library(ao_client SHARED
     include/ao/NetworkClient.h
     src/Overlay.cpp
     include/ao/Overlay.h
+    src/D3DHook.cpp
+    include/ao/D3DHook.h
     src/RemotePeds.cpp
     src/RemotePeds.h
 )
 
 target_include_directories(ao_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-target_link_libraries(ao_client PRIVATE PluginSDK::SA ao_shared enet user32 gdi32)
+target_link_libraries(ao_client PRIVATE PluginSDK::SA ao_shared enet user32 gdi32 d3d9)
 
 target_compile_definitions(ao_client PRIVATE
     TARGET_NAME="AndreasOnline"

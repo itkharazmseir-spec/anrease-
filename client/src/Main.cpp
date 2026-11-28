@@ -45,10 +45,14 @@
 // points at an address nobody is listening on, the plugin logs that and
 // keeps working exactly as it did before networking existed - position
 // tracking and the local log are never affected by the network state.
-// A standalone Win32 overlay window (ao::Overlay) also shows connection
-// status, the player roster, and chat - drawn entirely outside the game's
-// own renderer, so it keeps working regardless of game-address risk below.
-// See Overlay.h.
+// An overlay (ao::Overlay) also shows connection status, the player roster,
+// and chat. It used to be its own separate always-on-top Win32 window,
+// drawn entirely outside the game's own renderer; as of 2026-11-28 it is
+// instead drawn directly inside the game's own Direct3D frame via
+// ao::D3DHook, because the old separate window is invisible under this
+// user's real exclusive fullscreen (see Overlay.h and D3DHook.h for the
+// full story). Either way it keeps working regardless of the game-address
+// risk below.
 //
 // --- REMOTE PEDS + VEHICLE SYNC (step 3, 2026-11-26) --------------------
 // CPopulation::AddPed's real address for this RGL build was found (see
@@ -101,6 +105,7 @@
 #include "ao/GameAddrs.h"
 #include "ao/NetworkClient.h"
 #include "ao/Overlay.h"
+#include "ao/D3DHook.h"
 #include "LocalPlayer.h"
 #include "Log.h"
 #include "NetworkConfig.h"
@@ -374,6 +379,21 @@ public:
         });
 
         g_overlay.Start();
+
+        // Fix (2026-11-28): draws the overlay's HUD inside the game's own
+        // Direct3D frame instead of the old separate window, which is
+        // invisible under this user's real exclusive fullscreen (DirectX
+        // exclusive fullscreen never composites with any other window - see
+        // Overlay.h's class comment and D3DHook.h for the full story).
+        // Install() creates its own throwaway D3D9 device purely to patch a
+        // shared, driver-wide vtable slot; it never touches the game's own
+        // device, so it is safe to call from here regardless of whether the
+        // game's own D3D9 device already exists yet.
+        if (!ao::Install(&g_overlay)) {
+            ao::log::Error("D3DHook::Install failed - the chat/status HUD "
+                           "will not be visible this session, but nothing "
+                           "else in the plugin is affected");
+        }
 
         const std::string cfgPath = paths::GetPluginDirRelativePathA("AndreasOnline.cfg");
         const ao::NetworkConfig netCfg = ao::LoadNetworkConfig(cfgPath);
