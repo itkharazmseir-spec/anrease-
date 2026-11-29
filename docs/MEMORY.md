@@ -1531,3 +1531,384 @@ verified byte-for-byte identical on their machine (42487 bytes both
 sides). Not yet verified with a real in-game interior transition (left
 for the user's next live playtest, same as other in-game-only
 verification steps in this file).
+
+## 2026-11-27 (same session, after the anti-cheat fix): Invisible vehicle / invisible weapon after a store purchase - diagnosed, NOT yet fixed
+
+**Symptom reported by the user, from the very next live retest** (the one
+that confirmed both fixes above are working - purchases were delivered
+within 2 seconds, and the anti-cheat resync happened on the very next
+packet instead of taking 5+ seconds): the purchased vehicle (an Infernus)
+never appeared anywhere, and the purchased weapon (a shotgun) showed up
+only as "ammo 40" in the HUD with no weapon model in the player's hands
+and no weapon icon.
+
+**Diagnosis (code read, not yet confirmed with new Ghidra RE - see
+below):** both `LocalPlayer::GiveWeapon()` (`client/src/LocalPlayer.cpp`)
+and vehicle creation (`TryCreateCarForScript_RGL`, called from
+`RemotePedManager::SpawnStandaloneVehicle`, `client/src/RemotePeds.cpp`)
+work by writing directly into the game's own data structures / calling a
+single low-level creation function, deliberately bypassing the game's own
+higher-level `GiveWeapon()`/vehicle-dealer code (documented reason:
+that higher-level code is protected by a code-virtualization layer in
+this RGL build - see the "Item 6" write-up earlier in this file). The
+piece that is missing by skipping the high-level path is model
+streaming: GTA SA does not keep every weapon/vehicle model loaded in
+memory at all times - normally, the game's own code requests a specific
+model be streamed in (`CStreaming::RequestModel`) and can block until
+it's ready, before anything tries to use it. Nothing in this project's
+direct-write path does that. If the shotgun or Infernus model is not
+*already* loaded for some unrelated reason (e.g. the player hasn't
+encountered one recently, or isn't near matching traffic), the result is
+exactly what was observed: the game-side bookkeeping succeeds (ammo
+count updates, weapon slot is set; the vehicle object may even get
+created) but there is no mesh to render - an invisible weapon/vehicle.
+
+This is the same category of gap already disclosed earlier this session
+under "Item 3 (real player models)": that entry explicitly documents
+needing `CStreaming::HasModelLoaded`/`ms_aInfoForModel` (or an
+equivalent "is this model ready" check) for this specific RGL build, and
+that finding its real address requires Ghidra's `search_instructions`/
+byte-pattern search tools - which were reported as loaded on the Ghidra
+MCP bridge side but were **not reachable from this session** (calls to
+`force_decompile`, `get_functions`, `run_script_inline`, etc. all failed
+with "No such tool available", despite `list_tool_groups`/`check_tools`
+on the bridge itself reporting them as loaded and callable). This is a
+session/tool-exposure problem, not a Ghidra-side problem - the exact same
+blocker independently hit "Item 3" earlier.
+
+**Status: diagnosed, not fixed.** Actually fixing this properly needs:
+1. A session where the dynamic per-instance Ghidra tools (`get_functions`,
+   `force_decompile`, `search_instructions` or equivalent) are reachable
+   (this one, instance "ghidra", PID 4520, `gta_sa.exe` open - the
+   underlying data is there, just not reachable through this particular
+   session's tool wiring).
+2. Using those tools to locate this RGL build's real address for a model
+   streaming request/load-check (same category of lookup already done for
+   `FindPlayerPed`/`AddPed`/`CreateCarForScript`/`SetHeading` - see the
+   top of this file for the method), then calling it (and, if it's
+   asynchronous, polling/yielding briefly) before `GiveWeapon`/
+   `CreateCarForScript` for a model that isn't already loaded.
+
+**Quick, no-RE diagnostic the user can run to confirm this theory without
+any code change:** buy a weapon of a kind the player already has in hand
+(or has definitely picked up this session) vs. a brand new one, and a
+vehicle model that's common in nearby traffic vs. a rarer one (like
+Infernus). If the "already seen" items show up fine and only the
+"never seen yet" ones are invisible, that confirms streaming is the
+cause rather than, say, a position or spawn-pool problem.
+
+## 2026-11-28 (new session, resumed the Ghidra investigation): deep-dive
+results on invisible vehicle/weapon - root cause further confirmed,
+real fix still blocked, and a new risk factor found
+
+Picked this up again with a working Ghidra MCP connection (the earlier
+session's blocker - `connect_instance` failing - turned out to be the
+GhidraMCP HTTP Server running in UDS-only mode; fixed on the user's
+machine via Edit -> Tool Options -> "GhidraMCP HTTP Server" -> enable
+TCP Transport, then stop/restart the server). This let us resume
+decompiling, but the **same dynamic-tool-exposure gap documented above
+is still present in this session too**: tool groups loaded after the
+initial `connect_instance` (`analysis`, `xref`) report as "callable" on
+the bridge side but fail with "No such tool available" when actually
+invoked. So `search_instructions`, `get_xrefs_to/from`, and
+`search_byte_patterns` are still unusable here - we are still limited to
+the default-group tools (`find_functions`, `get_functions`,
+`list_data_items_by_xrefs`, `search_strings`, `list_program_items`,
+`read_memory`). `run_script_inline`/`run_ghidra_script` are also off
+(`GHIDRA_MCP_ALLOW_SCRIPTS` is intentionally left disabled per the
+user's own choice - do not re-ask about this).
+
+**New finding #1 - the binary is virtualized/obfuscated at the code
+level, not just "missing a symbol".** `list_program_items(kind="segments")`
+shows two anomalous regions not present in a normal PE: `.dev1`
+(~12.8 MB, marked executable *and* writable) and `.dev2` (~4 MB,
+writable). Several "interesting" entry points we decompiled turn out to
+be thin stubs that tail-call through a global function-pointer table
+instead of containing real code, e.g.:
+- `FUN_004c5af0` (boat-model-type check, called from
+  `CreateCarForScript_RGL`): body is just `(*_DAT_014b9b24)();`
+- `thunk_FUN_014f0a70` / `FUN_004214c0` (vehicle pool-get, also called
+  from `CreateCarForScript_RGL`): body is just `(*_DAT_014b9a5c)();`
+
+Ghidra can't resolve what these globals point to ("Could not recover
+jumptable... Too many branches... Treating indirect jump as call").
+This is the same style of protection the existing code comment in
+`client/src/LocalPlayer.cpp` already flags as the reason `GiveWeapon()`
+bypasses the game's native function - so this is now confirmed as a
+systemic property of this particular RGL build, not a one-off. It
+matters because **even if we eventually find the real address of the
+streaming-request function, there's now a real chance it's virtualized
+too**, which would put calling it directly in the same "unsafe, had to
+be worked around" category as `GiveWeapon`.
+
+**New finding #2 - traced the real (non-virtualized) `CVehicle`
+construction path all the way down and it does NOT contain a streaming
+check.** Full decompile chain, all via `get_functions(...,
+fields="decompiled_code,callees,signature")`:
+
+- `0x432000` `CreateCarForScript_RGL` (already known/named) calls
+  `FUN_006e3580` -> `FUN_006e3280`, a clean (non-virtualized)
+  `CPool<CVehicle>::New()` equivalent (bit-flag free-slot scanner,
+  stride `0xa18` = 2584 bytes), then the real `CVehicle` constructor
+  chain `0x6f3170` / `0x538baa` / `FUN_006f3177`.
+- `FUN_006f3177` (large init function) dereferences
+  `DAT_00a9d748 + modelId*4` - a strong candidate for this build's
+  `CModelInfo::ms_modelInfoPtrs`-equivalent array (pointer-per-model-id).
+  No streaming/loaded-state check guards this dereference.
+- Its callee `FUN_006d6740` - confirmed unrelated: vehicle
+  physics/handling field init (damage states, wheel physics,
+  suspension; ~80 struct fields).
+- Its callee `FUN_006d7270(this, modelId)` - references
+  `DAT_00a9d748 + modelId*4` **again** (second independent confirmation
+  of that array), and calls three more model-id-taking functions:
+  - `FUN_00532f80(this, modelId)` - actually a *virtual-call dispatcher*
+    (`(**(code**)(*this+0x18))(modelId); (**(code**)(*this+0x1c))();`),
+    not a streaming check - most likely a per-vehicle-type virtual
+    "set model index" hook.
+  - `FUN_006d1910(this, modelInfoPtr)` - reads a field at
+    `modelInfoPtr+0x24`, bumps a refcount at `(*that)+0x54`, caches the
+    result at `this+0x588`. Shape matches a **handling-data lookup /
+    refcount bump** (e.g. shared `CHandlingData` variant), not
+    streaming.
+  - `FUN_004c8bb0(modelId)` - looks up vehicle-class flags
+    (`modelInfoPtr+0x4a` indexes a class-flags table at `DAT_00c2e268`)
+    and returns an integer that varies by vehicle type/hardcoded model
+    IDs (looks like a wheel-count/variant-count property, e.g.
+    `CVehicleModelInfo::GetWheelsCount`-equivalent) - also not
+    streaming.
+
+**Conclusion so far:** none of the three model-id-taking callees in the
+real `CVehicle` constructor are a streaming request/check. This is
+actually consistent with how the original game works: `CreateCarForScript`
+is not supposed to request streaming itself - the calling script opcode
+(`CREATE_CAR`) assumes the model was already requested+loaded by a
+*separate*, earlier `REQUEST_MODEL` / `HAS_MODEL_LOADED` script command
+pair. So the missing piece is almost certainly a standalone
+`CStreaming::RequestModel`/`HasModelLoaded`-equivalent function (or the
+`ms_aInfoForModel` load-state array directly), not something hidden
+inside vehicle/weapon construction - and we have not yet located it in
+this build.
+
+**Attempted lead that didn't pan out:** `search_strings("(?i)stream")`
+only turns up 4 low-level `CdStream` I/O strings (`"CdStream"`,
+`"cdvd_stream"`, two thread/semaphore error strings). Tried
+`list_data_items_by_xrefs` on those string addresses hoping to land on
+the function(s) that reference them (which would very likely be
+`CdStreamInit`/`CdStreamThread`, close neighbors of the higher-level
+streaming-request logic) - but this tool does not do what its name
+implies in this session; it returned an unrelated flat list of IAT/data
+items, not xrefs to the addresses passed in. This is one more symptom of
+the same xref-tooling gap documented above, not a new bug.
+
+**Status: still diagnosed-not-fixed, and now with an added risk factor
+(possible virtualization of the real fix target).** Next concrete steps
+for a future session with better tool access:
+1. Get `search_instructions`/`get_xrefs_to` actually working (either a
+   session where the dynamically-loaded tool groups are properly wired,
+   or ask Ghidra directly via script execution if the user ever
+   reconsiders `GHIDRA_MCP_ALLOW_SCRIPTS`), then find xrefs to the
+   `CdStream`/`cdvd_stream` strings or to `DAT_00a9d748` to walk up to
+   the real streaming-request entry point.
+2. Alternative, possibly more robust path: instead of chasing
+   `CStreaming::RequestModel` directly, find this build's script-opcode
+   command table (`CTheScripts::commands`) and call through the
+   `REQUEST_MODEL`/`HAS_MODEL_LOADED` opcode handlers the same way the
+   game's own scripts do - script-command entry points are a stable,
+   already-exercised path and may not be virtualized even if the raw
+   `CStreaming` internals are, mirroring why going through the VM/opcode
+   layer can be safer than raw addresses in a protected build like this.
+3. Whichever address is found, it must go through the same
+   fingerprint-verification process already used for `FindPlayerPed_RGL`
+   /`AddPed_RGL`/`CreateCarForScript_RGL`/`SetHeading_RGL` in
+   `client/include/ao/GameAddrs.h` before being trusted, and must be
+   checked for virtualization (indirect `_DAT_xxx` dispatch) before
+   being called directly - if it's virtualized, it falls into the same
+   "unsafe to call, need a different workaround" bucket as `GiveWeapon`.
+
+---
+
+## Item 8: In-game HUD via D3D9 EndScene hook (2026-11-28)
+
+**Problem:** the chat/status overlay (`ao::Overlay`) was its own separate,
+always-on-top Win32 window. The user runs the game in real exclusive
+fullscreen, and a DirectX exclusive-fullscreen surface does not composite
+with ANY other window, however `WS_EX_TOPMOST`/layered it is - the overlay
+window was simply never visible, a fundamental fullscreen limitation, not a
+z-order bug.
+
+**Fix:** `client/include/ao/D3DHook.h` / `client/src/D3DHook.cpp`. Creates a
+throwaway, hidden-window `IDirect3DDevice9` purely to read its vtable - that
+vtable array is shared by every `IDirect3DDevice9` the same driver creates
+on the machine (standard COM/D3D9 behavior), so patching the `EndScene`
+function pointer (vtable slot 42, part of the public, documented D3D9 ABI)
+in that shared array redirects the GAME's own `EndScene` calls too, with no
+GTA-specific address needed at all. The hook calls the real `EndScene`
+first (game renders normally), then grabs the real back buffer via
+`GetBackBuffer`/`IDirect3DSurface9::GetDC` and draws the HUD with plain GDI
+via `Overlay::RenderFrame(HDC, width, height)`. `Overlay.h`/`.cpp` were
+rewritten to drop the window entirely (no more `HWND`/`WndProc`/message
+loop) - they now only hold the HUD's data/keyboard-polling thread and the
+`RenderFrame` draw method.
+Installed from `Main.cpp`'s `AndreasOnlineClient` constructor via
+`ao::Install(&g_overlay)`, right after `g_overlay.Start()`.
+
+## Item 9: Custom vehicle mod - "Ferrari FXX-K Evo" (2026-11-28)
+
+User supplied a "GTA Mobile" port vehicle mod (`alpha.dff` + 9 loose
+PNG/BMP textures, no `.txd`/IDE/handling data) and asked for it to be
+added to the webstore as a purchasable custom car.
+
+**Why it replaces an existing vehicle slot instead of getting a brand-new
+ID:** SA's vanilla vehicle ID range is 400-611 and EVERY id in that range
+is already assigned (confirmed by scanning `data/vehicles.ide` - zero gaps).
+Extending the engine's vehicle-model-ID space past 611 needs an unverified,
+risky memory-layout change (array-size expansion, the kind of thing tools
+like "Extreme ID Expander" do for big SA:MP servers) - far outside this
+project's established "verified addresses only" approach. The standard,
+safe alternative used throughout SA modding is to replace the model/texture
+files of an existing, rarely-seen vehicle so it looks like a brand new car
+to the player. Picked **model 503, "Hotring Racer B"** (`hotrinb.dff`/
+`hotrinb.txd`): it never spawns in normal traffic (`vehicles.ide` flags it
+`ignore`), only appearing in a couple of race missions, and its existing
+`HOTRING` handling line is already tuned for a fast sports car - a
+reasonable match for a hypercar, so no `handling.cfg` change was needed
+either. `webstore/store_server.py`'s `CATALOG` now has a
+`"ferrari_fxxk"` entry: `itemId=503`, same delivery path every other
+store vehicle already uses (`PurchaseDelivery` -> client's
+`SpawnStandaloneVehicle(503, ...)` - no new client/server code at all).
+
+**Confirmed by inspecting the supplied files directly (no tool run on the
+user's PC needed for this part):**
+- `alpha.dff`'s RW library/version ID is `0x1803FFFF` - the exact, standard
+  RenderWare 3.6.0.3 signature used by every vanilla GTA SA PC model, i.e.
+  this DFF is natively PC-compatible despite the "GTA Mobile" folder name,
+  not some incompatible mobile-only RW format.
+- Extracting ASCII strings from `alpha.dff` shows its materials reference
+  exactly these 10 texture names (must be the names inside the TXD, case
+  matters): `ferrarifxxkevo2018_badge`, `_cab`, `_chassis`, `_light`,
+  `_logof430`, `_misc`, `_remap`, `_rotor`, `_tread`, `_wheel` - these match
+  the 10 loose PNG/BMP files 1:1 by basename, so there is no ambiguity about
+  which image is which texture slot.
+
+**What is NOT done yet (needs the user's own PC, by design - see below):**
+packing those 10 images into an actual `hotrinb.txd` (a binary RenderWare
+Texture Dictionary) and getting `alpha.dff`/the new `hotrinb.txd` installed
+so the game loads them in place of the real Hotring Racer B. This was
+deliberately NOT hand-built as a from-scratch binary writer in this
+session: the RW TXD format (texture-native chunk header, platform/raster-
+format flags, mipmap layout) is reconstructable from public docs, but a
+subtly wrong flag can mean a crash or a black/missing texture with no way
+to verify it without actually running the game - which can't be done from
+here. Recommended, safer path (an established, widely-trusted community
+tool doing the risky binary work instead of an unverified from-scratch
+implementation): **Magic.TXD** to import the 10 images (named exactly as
+above) into a new `hotrinb.txd`, and **Mod Loader** (the well-known,
+`modloader/<folder>/` convention ASI plugin) to install the replacement
+`hotrinb.dff`/`hotrinb.txd` without touching `gta3.img` directly (which
+also sidesteps `gta3.img`'s ~940MB size being far too large to move through
+this session's file-transfer limits anyway). **Multiplayer consequence to
+flag to the user:** since this replaces a shared game asset, every other
+player who wants to see the Ferrari correctly (instead of whatever their
+own, unmodified Hotring Racer B looks like) needs the same `hotrinb.dff`/
+`hotrinb.txd` installed too - this is a client-side asset, the server/store
+cannot push it to anyone automatically.
+
+**Update (2026-11-29): Mod Loader never actually loads on this PC - switched
+to a direct, scripted `gta3.img` patch instead.** After placing
+`modloader.asi` in both the game root and `scripts\` (the only confirmed
+load location for the project's own `AndreasOnline.asi`), and the user
+confirming they launch `gta_sa.exe` directly (ruling out `FakePlayer.exe`
+as the loader), Mod Loader's own `.data\` folder still only had the shipped
+`.0`-suffixed template files - no runtime `config.ini`, no `modloader.log`,
+an empty `.profiles\` - clear evidence its `.asi` never actually
+initializes. Conclusion: whatever loads `AndreasOnline.asi` via `dinput8.dll`
+on this setup is almost certainly hardcoded to that one filename, not a
+generic multi-ASI scanner, so Mod Loader cannot work here no matter where
+its files are placed.
+
+Instead of continuing to fight the loader, wrote `tools/patch_gta3img.py`:
+a small, fully commented, auditable Python script (also copied to the game
+folder as `patch_gta3img.py` for convenience) that edits `models/gta3.img`
+(940,064,768 bytes, confirmed present) directly, using the standard,
+widely-documented IMG version-2 archive format (8-byte `"VER2"`+count
+header, then one 32-byte directory record per entry: 4-byte offset in
+2048-byte sectors, 2-byte size in sectors, 2 unused bytes, 24-byte name).
+The script finds the `hotrinb.dff`/`hotrinb.txd` directory entries, and for
+each: overwrites in place if the new (Ferrari) file fits within the old
+entry's already-allocated sector space, or otherwise appends the new data
+to the end of the archive and only rewrites that one 32-byte directory
+record to point at the new location/size - every other one of the
+archive's ~26000 entries is left completely untouched. It validates each
+input file's own RenderWare chunk-type header before writing anything
+(refuses if either is missing or doesn't look like a valid `.dff`/`.txd`),
+and re-reads the directory + data back after writing to confirm the result
+before declaring success. This needed no tool execution on the user's PC
+from this session (device_bash has been unavailable all session due to low
+disk space) - it's a script the user runs themselves with
+`python patch_gta3img.py "...\gta3.img" "...\modloader\FerrariFXXK"`,
+pointing at the already-built, already-verified Ferrari `hotrinb.dff`/
+`hotrinb.txd` pair sitting in the `modloader\FerrariFXXK\` folder from the
+earlier (now-abandoned) Mod Loader attempt. This keeps the Mod Loader
+installation harmless-but-unused rather than needing to be undone.
+
+**Update (2026-11-29, same day): `gta3.img` patch applied successfully, but
+the vehicle still failed to spawn - a separate, second bug, and the real
+root cause of the original complaint.** `AndreasOnline.log` showed:
+```
+[ERROR] RemotePedManager: model 503 did not report loaded in time before
+standalone vehicle creation - continuing anyway, vehicle may be invisible
+[ERROR] RemotePedManager: SpawnStandaloneVehicle failed (model 503 ...)
+```
+i.e. `RequestAndWaitForModel(503)` (GameAddrs.h) timed out polling
+`HasModelLoaded_RGL` within its 2000ms window, so `CreateCarForScript_RGL`
+never ran against a ready model and returned null - no vehicle at all,
+which is why this attempt looked *worse* than the original "wrong car"
+bug (that one at least spawned something, since the un-replaced vanilla
+hotrinb.dff/txd were tiny and loaded near-instantly).
+
+Root cause: the custom `hotrinb.txd` built in the step above used full
+source-image resolution with **no compression** (RASTER_8888, one byte
+per channel) - 10,093,864 bytes, dominated by a single 1024x1024
+`_remap` texture (4.19MB alone). The original vanilla `hotrinb.txd` this
+replaced was a mere 28,672 bytes total. Read gta-reversed's
+`Streaming.cpp` (a public, trusted 1.0 US decompilation - used here only
+to understand *behavior*, no addresses taken from it) to check whether
+this was a hard buffer-size wall: `CStreaming::Init()` sizes
+`ms_streamingBufferSize` dynamically, as the MAXIMUM sector-size entry
+found across the whole CD directory during `LoadCdDirectory()` - which
+runs fresh at every game launch and would include our patched (now much
+larger) directory entries, so in principle the engine should auto-scale
+its buffer to fit. Whether this specific RGL build really behaves
+identically wasn't established with certainty (no live debugging was
+done - Ghidra was available but not used this round, given time/effort
+tradeoffs), so rather than chase the exact numeric wall, the straightforward,
+unambiguously-safe fix was applied: the 10 source Ferrari textures were
+each downscaled to 1/4 of their linear dimensions (e.g. the 1024x1024
+`_remap` -> 256x256) and `hotrinb.txd` rebuilt with the exact same
+already-verified `rwtools`-based pipeline (`build_txd`, same uncompressed
+RASTER_8888 format - no new binary-format risk introduced) - new size
+**632,104 bytes**, about 22x smaller than the first attempt and much
+closer in scale to the original 28,672-byte vanilla file, while still
+far more detailed than it. This keeps every other part of the chain
+(the `.dff`, the `vehicles.ide` line, the IMG patch script, Mod Loader
+being bypassed) completely unchanged - only `hotrinb.txd`'s pixel
+dimensions differ. Re-running `tools/patch_gta3img.py` (unchanged) with
+this new, smaller `hotrinb.txd` appends it as a fresh entry the same way
+as before (the old, oversized 10MB entry from the first attempt is left
+behind as harmless dead space in `gta3.img` - no need to clean it up).
+
+If this does NOT fix the spawn failure, the next things to check, in
+order: (1) re-read `AndreasOnline.log` after this retest - if the
+"did not report loaded" error is gone, the fix worked; (2) if it recurs
+even with files this close in size to the vanilla original, the real
+bottleneck probably isn't total byte size at all, and would need actual
+live inspection via the Ghidra MCP tools of this RGL build's real
+streaming-buffer-sizing code at runtime (not just gta-reversed's 1.0 US
+source) to find the true cause; (3) as a quick, cheap, independent test
+that costs nothing to try alongside either of the above, the
+`RequestAndWaitForModel` timeout used by `SpawnStandaloneVehicle`
+(`RemotePeds.cpp`) could be raised well past 2000ms, in case this is
+actually a slow-disk/fragmented-`gta3.img` read-time issue rather than a
+hard engine limit - this needs a client rebuild + redeploy of
+`AndreasOnline.asi`, not just a data-file change, so it was left as a
+documented next step rather than attempted in this same pass.

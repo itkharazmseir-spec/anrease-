@@ -299,7 +299,31 @@ bool RemotePedManager::SpawnStandaloneVehicle(int32_t modelId, float x, float y,
     // GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment. This is the
     // path a store/shop purchase actually goes through, i.e. this is the fix
     // for the originally-reported "buy a car, it's invisible" bug.
-    if (!RequestAndWaitForModel(modelId)) {
+    //
+    // Fix (2026-11-29): raised the wait from the default 2000ms to 15000ms,
+    // specifically for this standalone/purchase path. Real-world finding
+    // testing the custom "Ferrari FXX-K Evo" vehicle mod (replacing model
+    // 503, "Hotring Racer B" - see docs/MEMORY.md item 9 and its "Update
+    // (2026-11-29)" follow-ups): the model consistently failed to report
+    // loaded within the old 2000ms window and the vehicle never spawned at
+    // all, even after the replacement TXD was shrunk ~16x (10MB -> ~610KB)
+    // and an unusual embedded "Collision Model" clump extension was removed
+    // from the DFF - neither change made any difference, which rules out
+    // both texture size and that extension as the cause. The one variable
+    // that was NOT (and, without proper mesh-decimation tooling, could not
+    // safely be) reduced is the replacement DFF's geometry complexity: its
+    // two Geometry structs are roughly 118KB and 514KB vs. a vanilla
+    // Hotring Racer B whose ENTIRE file (frames+geometry+materials+
+    // collision combined) was only ~224KB - i.e. a detailed, "mobile game"-
+    // sourced mesh is doing meaningfully more real work (vertex/index
+    // buffer creation on the main thread) to finish streaming in than any
+    // vanilla SA vehicle. 15000ms is a generous, safe upper bound for that
+    // one-time load (it only affects the few hundred milliseconds right
+    // after a purchase, never a per-frame cost); it does not change
+    // SpawnVehicle()'s default above, since that path hasn't shown this
+    // problem for ordinary (vanilla-sized) vehicles other players are
+    // driving.
+    if (!RequestAndWaitForModel(modelId, 15000)) {
         log::Error("RemotePedManager: model %d did not report loaded in time "
                    "before standalone vehicle creation - continuing anyway, "
                    "vehicle may be invisible", modelId);
