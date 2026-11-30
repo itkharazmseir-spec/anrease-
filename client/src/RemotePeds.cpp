@@ -6,7 +6,6 @@
 #include "Log.h"
 #include "MainThreadGuard.h"
 
-#include <cmath>
 #include <utility>
 #include <windows.h>
 
@@ -213,57 +212,15 @@ CPed* RemotePedManager::SpawnPed(const proto::PlayerState& state) {
 CVehicle* RemotePedManager::SpawnVehicle(const proto::PlayerState& state) {
     CVehicle* veh = nullptr;
 
-    // 2026-11-27, real-world finding: unlike SpawnPed above, this call does
-    // NOT wrap AllThreadsSuspendGuard around CreateCarForScript_RGL anymore.
-    // A real in-game test (FakePlayer's automatic test cycle, phase 3 "IN
-    // VEHICLE") reproduced a hang - the whole game froze and then had to be
-    // force-closed - every time this phase ran with the guard in place,
-    // right at vehicle creation. That matches a classic deadlock, not the
-    // original race: CreateCarForScript almost certainly needs to pump
-    // CStreaming (the game's background model/collision loader thread) to
-    // finish bringing the vehicle's resources in, and AllThreadsSuspendGuard
-    // had suspended that very thread for the whole duration of this call -
-    // so the call waits forever for a thread that can never run again until
-    // this function returns, which it can't do until that thread runs. This
-    // is a guaranteed deadlock for any vehicle that needs streaming, not the
-    // rare "mid-allocation" hang disclosed for peds in MainThreadGuard.h.
-    //
-    // Also worth noting: the ORIGINAL 100%-reproducible crash this project
-    // fixed was only ever confirmed for ped spawn (AddPed_RGL) via real
-    // testing - vehicle spawn was never actually shown to have the same
-    // race in the first place. Suspending all threads here was added
-    // symmetrically "to be safe," but that assumption turned out to make
-    // things strictly worse for vehicles. So for now: SpawnVehicle keeps
-    // the __try/__except (TryCreateCarForScript_RGL, below) - which still
-    // turns a genuine access-violation crash into a caught nullptr, with no
-    // thread-suspension cost at all - but does NOT suspend any other
-    // threads around the call.
-    //
-    // This does leave the original race (if it even exists here) formally
-    // unaddressed for vehicles. If real testing ever shows vehicle spawn
-    // crashing (not hanging) the same way ped spawn once did, that would
-    // need a narrower fix scoped to just the pool-insert step inside
-    // CreateCarForScript - not a blanket suspend-every-thread around the
-    // whole call, since that call can block on streaming.
-    // Fix (2026-11-28): request + wait for the model BEFORE creating the
-    // vehicle - see GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment
-    // for the full root-cause writeup. Without this, CreateCarForScript_RGL
-    // silently takes its own internal "model not loaded" fallback branch and
-    // still returns a non-null vehicle pointer - the old symptom was never a
-    // crash or an error, just an invisible vehicle. A timeout here is not
-    // treated as fatal: we still attempt creation (same as before this fix),
-    // just with an error logged so a real streaming failure is visible
-    // instead of silently producing another invisible vehicle.
-    if (!RequestAndWaitForModel(state.vehicleModel)) {
-        log::Error("RemotePedManager: model %d did not report loaded in time "
-                   "before vehicle creation for player %u - continuing "
-                   "anyway, vehicle may be invisible",
-                   state.vehicleModel, state.playerId);
+    // Same risk and same fix as SpawnPed above - see RemotePeds.h and
+    // MainThreadGuard.h. Same C2712 reason for calling through
+    // TryCreateCarForScript_RGL instead of an inline __try/__except here.
+    {
+        AllThreadsSuspendGuard suspendGuard;
+        veh = TryCreateCarForScript_RGL(state.vehicleModel,
+                                        CVector(state.x, state.y, state.z),
+                                        /*doMissionCleanup=*/0);
     }
-
-    veh = TryCreateCarForScript_RGL(state.vehicleModel,
-                                    CVector(state.x, state.y, state.z),
-                                    /*doMissionCleanup=*/0);
 
     if (!veh) {
         log::Error("RemotePedManager: CreateCarForScript returned null (or "
@@ -278,105 +235,9 @@ CVehicle* RemotePedManager::SpawnVehicle(const proto::PlayerState& state) {
     return veh;
 }
 
-bool RemotePedManager::SpawnStandaloneVehicle(int32_t modelId, float x, float y, float z) {
-    // 2026-11-27, found during the first real in-game test of the store:
-    // several vehicle purchases made back-to-back (while standing still)
-    // all spawned at the exact same point and piled on top of each other -
-    // easy to mistake for "nothing happened" since they're indistinguishable
-    // at a glance and the game's own collision response can shove them off
-    // in unpredictable directions. Spreading repeated calls around a small
-    // circle keeps each one visible and separable. This is purely cosmetic
-    // spacing, not game-state - resets to the same sequence each time the
-    // plugin (re)loads, which is fine for what it's for.
-    static int s_spawnIndex = 0;
-    const int index = s_spawnIndex++;
-    constexpr float kSpawnRadius = 4.0f;
-    const float angle = static_cast<float>(index) * 2.39996323f; // golden-angle spacing
-    const float offsetX = kSpawnRadius * std::cos(angle);
-    const float offsetY = kSpawnRadius * std::sin(angle);
-
-    // Fix (2026-11-28): same request+wait as SpawnVehicle() above - see
-    // GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment. This is the
-    // path a store/shop purchase actually goes through, i.e. this is the fix
-    // for the originally-reported "buy a car, it's invisible" bug.
-    //
-    // Fix (2026-11-29): raised the wait from the default 2000ms to 15000ms,
-    // specifically for this standalone/purchase path. Real-world finding
-    // testing the custom "Ferrari FXX-K Evo" vehicle mod (replacing model
-    // 503, "Hotring Racer B" - see docs/MEMORY.md item 9 and its "Update
-    // (2026-11-29)" follow-ups): the model consistently failed to report
-    // loaded within the old 2000ms window and the vehicle never spawned at
-    // all, even after the replacement TXD was shrunk ~16x (10MB -> ~610KB)
-    // and an unusual embedded "Collision Model" clump extension was removed
-    // from the DFF - neither change made any difference, which rules out
-    // both texture size and that extension as the cause. The one variable
-    // that was NOT (and, without proper mesh-decimation tooling, could not
-    // safely be) reduced is the replacement DFF's geometry complexity: its
-    // two Geometry structs are roughly 118KB and 514KB vs. a vanilla
-    // Hotring Racer B whose ENTIRE file (frames+geometry+materials+
-    // collision combined) was only ~224KB - i.e. a detailed, "mobile game"-
-    // sourced mesh is doing meaningfully more real work (vertex/index
-    // buffer creation on the main thread) to finish streaming in than any
-    // vanilla SA vehicle. 15000ms is a generous, safe upper bound for that
-    // one-time load (it only affects the few hundred milliseconds right
-    // after a purchase, never a per-frame cost); it does not change
-    // SpawnVehicle()'s default above, since that path hasn't shown this
-    // problem for ordinary (vanilla-sized) vehicles other players are
-    // driving.
-    if (!RequestAndWaitForModel(modelId, 15000)) {
-        log::Error("RemotePedManager: model %d did not report loaded in time "
-                   "before standalone vehicle creation - continuing anyway, "
-                   "vehicle may be invisible", modelId);
-    }
-
-    CVehicle* veh = TryCreateCarForScript_RGL(modelId, CVector(x + offsetX, y + offsetY, z),
-                                               /*doMissionCleanup=*/0);
-    if (!veh) {
-        log::Error("RemotePedManager: SpawnStandaloneVehicle failed (model %d at "
-                   "%.3f %.3f %.3f) - fingerprint mismatch, invalid model, or the "
-                   "game itself refused",
-                   modelId, x, y, z);
-        return false;
-    }
-    log::Info("RemotePedManager: spawned standalone vehicle (model %d) at %.3f %.3f %.3f",
-              modelId, x + offsetX, y + offsetY, z);
-    return true;
-}
-
 void RemotePedManager::RetirePed(CPed* ped) {
     if (!ped) return;
     __try {
-        ped->m_fHealth = 0.0f;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Already gone one way or another - nothing more to do.
-    }
-}
-
-// 2026-11-27, user feedback after the FakePlayer auto-test cycle: switching
-// a remote player's representation from an on-foot ped to a vehicle used
-// RetirePed() (health = 0) and looked, every single time, exactly like the
-// ped dying - ragdoll/death animation - right before the car appeared
-// ("می‌چرخه می‌میره" - "it circles, it dies"). That is a fair complaint:
-// entering a car is not the same event as a player disconnecting, so it
-// should not look like one.
-//
-// HideOldPed() does the SAME two field writes RetirePed()/Tick() already do
-// elsewhere in this file (CPed::GetPosition() and CPed::m_fHealth - no new
-// game address of any kind), just combined and reordered: move the ped deep
-// underground FIRST, then kill it. By the time the health write triggers
-// the game's own death/ragdoll animation, the ped is already invisible
-// underground, so nothing is seen to die - but the game's own per-frame
-// corpse-cleanup logic still eventually reclaims the pool slot, exactly as
-// it would have under plain RetirePed(). This is strictly an improvement
-// over RetirePed() for this one case (switching to a vehicle); RetirePed()
-// itself is unchanged and still used as-is for an actual disconnect
-// (MarkDisconnected), where showing the avatar going down IS a reasonable
-// way to represent "this player just left".
-void RemotePedManager::HideOldPed(CPed* ped) {
-    if (!ped) return;
-    __try {
-        CVector& pos = ped->GetPosition();
-        pos.z -= 1000.0f;
         ped->m_fHealth = 0.0f;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // Already gone one way or another - nothing more to do.
@@ -389,13 +250,10 @@ void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
     const unsigned long long now = NowMs();
 
     if (wantsVehicle) {
-        // Switched (or newly joined) into a vehicle: hide any on-foot ped
-        // first so we never show both at once. Uses HideOldPed() (teleport
-        // underground, then kill), not RetirePed() - see HideOldPed's own
-        // comment above for why: RetirePed() alone made every vehicle entry
-        // look like the ped dying in place.
+        // Switched (or newly joined) into a vehicle: retire any on-foot ped
+        // first so we never show both at once.
         if (avatar.ped) {
-            HideOldPed(avatar.ped);
+            RetirePed(avatar.ped);
             avatar.ped = nullptr;
         }
 
