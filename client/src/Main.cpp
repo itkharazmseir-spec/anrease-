@@ -110,6 +110,7 @@
 #include "Log.h"
 #include "NetworkConfig.h"
 #include "RemotePeds.h"
+#include "MainThreadDispatch.h"
 
 #include "eWeaponType.h"
 
@@ -162,6 +163,7 @@ DWORD WINAPI PollThreadProc(LPVOID) {
         g_remotePeds.Tick();
 
         const auto& s = g_localPlayer.Snapshot();
+        g_remotePeds.SetLocalPosition(s.x, s.y, s.valid);
 
         if (s.valid && !loggedSpawnPos) {
             loggedSpawnPos = true;
@@ -403,6 +405,14 @@ public:
                       netCfg.accountUser.empty() ? "(anonymous)" : netCfg.accountUser.c_str());
         g_network.Connect(netCfg.serverIp, netCfg.serverPort, netCfg.playerName,
                            netCfg.accountUser, netCfg.accountPassword);
+
+        if (ao::MainThreadDispatch::Install()) {
+            ao::log::Info("main-thread dispatch installed (PeekMessageA import hook): ped/vehicle "
+                          "spawns will run on the game's own thread");
+        } else {
+            ao::log::Error("main-thread dispatch NOT installed - falling back to suspending all "
+                           "threads around spawns (less safe)");
+        }
 
         HANDLE hThread = CreateThread(nullptr, 0, PollThreadProc, nullptr, 0, nullptr);
         if (!hThread) {

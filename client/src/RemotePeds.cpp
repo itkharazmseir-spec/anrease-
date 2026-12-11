@@ -5,8 +5,10 @@
 #include "CVehicle.h"
 #include "Log.h"
 #include "MainThreadGuard.h"
+#include "MainThreadDispatch.h"
 
 #include <cmath>
+#include <cstddef>
 #include <utility>
 #include <windows.h>
 
@@ -162,6 +164,187 @@ CVehicle* TryCreateCarForScript_RGL(int modelId, const CVector& pos, unsigned ch
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// 2026-12-11: INVISIBLE REMOTE VEHICLES - no-wait model check + substitute.
+//
+// Real-world finding (AndreasOnline.log from a 10-bot test): EVERY remote
+// vehicle spawn logged "model N did not report loaded in time ... vehicle may
+// be invisible" (83 of 83). The model request is made from the plugin's own
+// polling thread and nothing guarantees the game ever streams the model in
+// for that request, so the 2000 ms wait always expired, CreateCarForScript_RGL
+// then took its documented "model not loaded" fallback branch (see
+// GameAddrs.h) and returned a vehicle with no render data - an invisible car.
+// The same 2 s wait also froze network polling once per spawned vehicle.
+//
+// Fix: HasModelLoaded_RGL is the very check CreateCarForScript_RGL itself uses
+// to choose between the real path and the invisible fallback, so it is the
+// authoritative answer to "will this model be visible?". We now
+//   1. ask the game to stream the wanted model in (fire-and-forget, so that
+//      a later spawn of the same model can use it),
+//   2. wait only briefly (kModelWaitMs),
+//   3. if it is still not resident, spawn the nearest-id ORDINARY CAR that IS
+//      resident instead (a visible car of another model beats an invisible one).
+// If nothing suitable is resident we fall back to the old behaviour.
+// Helpers hold only raw POD data + __try, so they are MSVC C2712-safe.
+// ---------------------------------------------------------------------------
+bool IsVehicleModelLoadedNow(int modelId) {
+    if (!VerifyHasModelLoadedFingerprint()) return false;
+    using HasModelLoadedFn = unsigned char(__cdecl*)(int);
+    auto fn = reinterpret_cast<HasModelLoadedFn>(kAddr_HasModelLoaded_RGL);
+    __try {
+        return fn(modelId) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RequestModelNoWait(int modelId) {
+    if (!VerifyRequestModelFingerprint()) return;
+    using RequestModelFn = void(__cdecl*)(int, int);
+    auto fn = reinterpret_cast<RequestModelFn>(kAddr_RequestModel_RGL);
+    __try {
+        fn(modelId, kStreamingGameRequired);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Ordinary four-wheeled road vehicles only: no boats, aircraft, trains,
+// trailers, bikes, RC toys or the Rhino - those would look wrong as a
+// stand-in for a car.
+bool IsSafeSubstituteVehicle(int m) {
+    static const int kExcluded[] = {
+        // boats
+        430, 446, 452, 453, 454, 472, 473, 484, 493, 595,
+        // aircraft
+        417, 425, 447, 460, 469, 476, 487, 488, 497, 511, 512, 513, 519, 520,
+        548, 553, 563, 577, 592, 593,
+        // trains, trailers
+        449, 450, 435, 569, 570, 584, 590, 591, 606, 607, 608, 610, 611, 537, 538,
+        // bikes
+        448, 461, 462, 463, 468, 471, 521, 522, 523, 581, 586,
+        // RC toys / tank
+        441, 464, 465, 501, 564, 594, 432,
+    };
+    if (m < 400 || m > 611) return false;
+    for (int e : kExcluded) {
+        if (e == m) return false;
+    }
+    return true;
+}
+
+// Returns the model to actually spawn. *substituted is true when it differs
+// from `wanted` because `wanted` was not resident.
+int ChooseRenderableVehicleModel(int wanted, bool* substituted, unsigned waitMs) {
+    *substituted = false;
+    if (IsVehicleModelLoadedNow(wanted)) return wanted;
+
+    RequestModelNoWait(wanted);
+    for (unsigned waited = 0; waited < waitMs; waited += 5) {
+        Sleep(5);
+        if (IsVehicleModelLoadedNow(wanted)) return wanted;
+    }
+
+    for (int d = 1; d <= 211; ++d) {
+        const int lo = wanted - d;
+        const int hi = wanted + d;
+        if (IsSafeSubstituteVehicle(lo) && IsVehicleModelLoadedNow(lo)) {
+            *substituted = true;
+            return lo;
+        }
+        if (IsSafeSubstituteVehicle(hi) && IsVehicleModelLoadedNow(hi)) {
+            *substituted = true;
+            return hi;
+        }
+    }
+    return wanted; // nothing resident that we trust - old behaviour
+}
+
+
+// ---------------------------------------------------------------------------
+// 2026-12-11: stability + scalability.
+//
+//  * Spawns run on the game's own main thread (MainThreadDispatch.h) instead of
+//    "suspend every other thread" - the latter could freeze/corrupt the game
+//    when several players joined at once (observed crash while the 3rd ped of
+//    a 10-bot test was being created).
+//  * At most kMaxMaterialized peds/vehicles exist at once and only players
+//    within kStreamInRadius of the local player get one, so 1000 connected
+//    players cost 1000 small records, not 1000 game entities. Spawns are
+//    rate-limited (kMinSpawnGapMs).
+//  * Vehicles cannot be deleted (no verified address), so they are recycled:
+//    a vehicle nobody drives any more is parked far away and reused. The old
+//    code left every vehicle behind on the road; other remote vehicles, which
+//    are teleported along their path, then rammed them and exploded.
+//  * Every remote vehicle gets its velocity zeroed and health reset each tick
+//    (it is moved by teleporting, so physics must not accumulate speed/damage).
+// ---------------------------------------------------------------------------
+constexpr int   kMaxMaterialized  = 40;
+constexpr int   kMaxVehicles      = 24;
+constexpr float kStreamInRadius   = 200.0f;
+constexpr float kStreamOutRadius  = 260.0f;
+constexpr unsigned long long kMinSpawnGapMs    = 200;
+constexpr unsigned long long kRebalanceEveryMs = 500;
+constexpr DWORD kMainThreadTimeoutMs = 1500;
+constexpr float kParkedAltitude = 900.0f;
+
+// CPhysical::m_vecMoveSpeed / m_vecTurnSpeed and CVehicle::m_fHealth, offsets
+// verified against plugin-sdk (VALIDATE_OFFSET in CPhysical.h / CVehicle.h).
+constexpr std::ptrdiff_t kOffMoveSpeed     = 0x44;
+constexpr std::ptrdiff_t kOffTurnSpeed     = 0x50;
+constexpr std::ptrdiff_t kOffVehicleHealth = 0x4C0;
+
+bool KeepVehicleCalm(CVehicle* v) {
+    if (!v) return false;
+    __try {
+        char* base = reinterpret_cast<char*>(v);
+        float* mv = reinterpret_cast<float*>(base + kOffMoveSpeed);
+        float* tv = reinterpret_cast<float*>(base + kOffTurnSpeed);
+        mv[0] = mv[1] = mv[2] = 0.0f;
+        tv[0] = tv[1] = tv[2] = 0.0f;
+        *reinterpret_cast<float*>(base + kOffVehicleHealth) = 1000.0f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool PlaceParkedVehicle(CVehicle* v, float x, float y) {
+    if (!v) return false;
+    __try {
+        v->GetPosition() = CVector(x, y, kParkedAltitude);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return KeepVehicleCalm(v);
+}
+
+struct PedJob {
+    unsigned model;
+    float x, y, z;
+    CPed* result;
+};
+
+void PedJobFn(void* p) {
+    PedJob* j = static_cast<PedJob*>(p);
+    j->result = TryAddPed_RGL(PED_TYPE_CIVMALE, j->model, CVector(j->x, j->y, j->z), /*makeWander=*/false);
+}
+
+struct VehicleJob {
+    int wanted;
+    float x, y, z;
+    unsigned waitMs;
+    int model;
+    bool substituted;
+    CVehicle* result;
+};
+
+void VehicleJobFn(void* p) {
+    VehicleJob* j = static_cast<VehicleJob*>(p);
+    j->model = ChooseRenderableVehicleModel(j->wanted, &j->substituted, j->waitMs);
+    j->result = TryCreateCarForScript_RGL(j->model, CVector(j->x, j->y, j->z), /*doMissionCleanup=*/0);
+}
+
 } // namespace
 
 void RemotePedManager::ResetInterpolation(RemoteAvatar& avatar, float x, float y, float z, float heading, unsigned long long nowMs) {
@@ -191,10 +374,19 @@ CPed* RemotePedManager::SpawnPed(const proto::PlayerState& state) {
     // C2712 - a real build failure this caused the first time this was
     // compiled with real MSVC, not just mingw).
     {
-        AllThreadsSuspendGuard suspendGuard;
-        ped = TryAddPed_RGL(PED_TYPE_CIVMALE, ResolveRemotePedModel(state.pedModel),
-                            CVector(state.x, state.y, state.z),
-                            /*makeWander=*/false);
+        PedJob job{ResolveRemotePedModel(state.pedModel), state.x, state.y, state.z, nullptr};
+        if (MainThreadDispatch::Active()) {
+            // Runs between two frames on the game's own thread. On timeout the
+            // job is guaranteed not to run later; the next packet just retries.
+            if (!MainThreadDispatch::RunBlocking(PedJobFn, &job, kMainThreadTimeoutMs)) {
+                return nullptr;
+            }
+        } else {
+            // Hook not available: old behaviour (suspend every other thread).
+            AllThreadsSuspendGuard suspendGuard;
+            PedJobFn(&job);
+        }
+        ped = job.result;
     }
 
     if (!ped) {
@@ -254,16 +446,42 @@ CVehicle* RemotePedManager::SpawnVehicle(const proto::PlayerState& state) {
     // treated as fatal: we still attempt creation (same as before this fix),
     // just with an error logged so a real streaming failure is visible
     // instead of silently producing another invisible vehicle.
-    if (!RequestAndWaitForModel(state.vehicleModel)) {
-        log::Error("RemotePedManager: model %d did not report loaded in time "
-                   "before vehicle creation for player %u - continuing "
-                   "anyway, vehicle may be invisible",
-                   state.vehicleModel, state.playerId);
+    // Recycle a parked vehicle first; never create more than kMaxVehicles
+    // (they cannot be deleted again).
+    veh = AcquireParkedVehicle(state.vehicleModel);
+    if (veh) {
+        log::Info("RemotePedManager: reusing a parked vehicle for player %u (model %d)",
+                  state.playerId, state.vehicleModel);
+        return veh;
+    }
+    if (m_createdVehicles >= kMaxVehicles) {
+        return nullptr; // budget used up; the avatar stays hidden until one is parked
     }
 
-    veh = TryCreateCarForScript_RGL(state.vehicleModel,
-                                    CVector(state.x, state.y, state.z),
-                                    /*doMissionCleanup=*/0);
+    VehicleJob vjob{state.vehicleModel, state.x, state.y, state.z, 0u, state.vehicleModel, false, nullptr};
+    if (MainThreadDispatch::Active()) {
+        // On the game thread we must not sleep (it would stall streaming);
+        // we just use whatever is resident right now.
+        vjob.waitMs = 0;
+        if (!MainThreadDispatch::RunBlocking(VehicleJobFn, &vjob, kMainThreadTimeoutMs)) {
+            return nullptr;
+        }
+    } else {
+        vjob.waitMs = 150;
+        VehicleJobFn(&vjob);
+    }
+    veh = vjob.result;
+    const int spawnModel = vjob.model;
+    const bool substituted = vjob.substituted;
+    if (substituted) {
+        log::Info("RemotePedManager: model %d is not resident - spawning loaded "
+                  "model %d for player %u instead so the vehicle is visible",
+                  state.vehicleModel, spawnModel, state.playerId);
+    } else if (!IsVehicleModelLoadedNow(spawnModel)) {
+        log::Error("RemotePedManager: model %d not resident and no loaded "
+                   "substitute found for player %u - vehicle may be invisible",
+                   state.vehicleModel, state.playerId);
+    }
 
     if (!veh) {
         log::Error("RemotePedManager: CreateCarForScript returned null (or "
@@ -273,8 +491,9 @@ CVehicle* RemotePedManager::SpawnVehicle(const proto::PlayerState& state) {
         return nullptr;
     }
 
+    ++m_createdVehicles;
     log::Info("RemotePedManager: spawned vehicle (model %d) for player %u at %.3f %.3f %.3f",
-              state.vehicleModel, state.playerId, state.x, state.y, state.z);
+              spawnModel, state.playerId, state.x, state.y, state.z);
     return veh;
 }
 
@@ -414,6 +633,13 @@ void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
     const bool wantsVehicle = state.vehicleModel >= 0;
     const unsigned long long now = NowMs();
 
+    if (!avatar.ped && !avatar.vehicle) {
+        // Not (yet) a game entity: keep only where they are (cheap), and
+        // create one only if they are close enough and the budget allows.
+        ResetInterpolation(avatar, state.x, state.y, state.z, state.headingRad, now);
+        if (!ShouldMaterialize(state, now)) return;
+    }
+
     if (wantsVehicle) {
         // Switched (or newly joined) into a vehicle: hide any on-foot ped
         // first so we never show both at once. Uses HideOldPed() (teleport
@@ -431,6 +657,10 @@ void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
         // change means a fresh spawn; the old vehicle is left parked, same
         // as the on-foot transition described in RemotePeds.h.
         if (!avatar.vehicle || avatar.vehicleModel != state.vehicleModel) {
+            if (avatar.vehicle) {
+                ParkVehicle(avatar.vehicle, avatar.vehicleModel);
+                avatar.vehicle = nullptr;
+            }
             avatar.vehicle = SpawnVehicle(state);
             avatar.vehicleModel = state.vehicleModel;
             ResetInterpolation(avatar, state.x, state.y, state.z, state.headingRad, now);
@@ -454,8 +684,9 @@ void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
 
     // On foot.
     if (avatar.vehicle) {
-        // Switched out of the vehicle: forget it (left parked, see
-        // RemotePeds.h) and fall through to spawn a fresh ped below.
+        // Switched out of the vehicle: recycle it (parked out of sight, reused
+        // later) and fall through to spawn a fresh ped below.
+        ParkVehicle(avatar.vehicle, avatar.vehicleModel);
         avatar.vehicle = nullptr;
         avatar.vehicleModel = -1;
     }
@@ -519,6 +750,9 @@ void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
 void RemotePedManager::Tick() {
     const unsigned long long now = NowMs();
 
+    Rebalance(now);
+    MaintainParkedVehicles();
+
     for (auto it = m_avatars.begin(); it != m_avatars.end(); ++it) {
         RemoteAvatar& avatar = it->second;
         if (!avatar.ped && !avatar.vehicle) continue;
@@ -559,6 +793,10 @@ void RemotePedManager::Tick() {
                 // "vehicle may not visually point the right way" limitation
                 // noted in RGL_COMPAT_NOTES.md.
                 SetHeading_RGL(avatar.vehicle, heading);
+                if (!KeepVehicleCalm(avatar.vehicle)) {
+                    log::Error("RemotePedManager: stale vehicle pointer for player %u during Tick - will respawn", it->first);
+                    avatar.vehicle = nullptr;
+                }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 log::Error("RemotePedManager: stale vehicle pointer for player %u during Tick - will respawn", it->first);
                 avatar.vehicle = nullptr;
@@ -607,6 +845,85 @@ void RemotePedManager::Tick() {
     }
 }
 
+void RemotePedManager::SetLocalPosition(float x, float y, bool valid) {
+    m_localX = x;
+    m_localY = y;
+    m_haveLocal = valid;
+}
+
+bool RemotePedManager::ShouldMaterialize(const proto::PlayerState& s, unsigned long long now) {
+    if (m_haveLocal) {
+        const float dx = s.x - m_localX;
+        const float dy = s.y - m_localY;
+        if (dx * dx + dy * dy > kStreamInRadius * kStreamInRadius) return false;
+    }
+    if (now - m_lastSpawnMs < kMinSpawnGapMs) return false;
+
+    int alive = 0;
+    for (const auto& kv : m_avatars) {
+        if (kv.second.ped || kv.second.vehicle) ++alive;
+    }
+    if (alive >= kMaxMaterialized) return false;
+
+    m_lastSpawnMs = now;
+    return true;
+}
+
+void RemotePedManager::ParkVehicle(CVehicle* v, int model) {
+    if (!v) return;
+    if (m_freeVehicles.size() >= static_cast<size_t>(kMaxVehicles)) return;
+    ParkedVehicle p;
+    p.vehicle = v;
+    p.model = model;
+    m_freeVehicles.push_back(p);
+}
+
+CVehicle* RemotePedManager::AcquireParkedVehicle(int model) {
+    if (m_freeVehicles.empty()) return nullptr;
+    size_t pick = m_freeVehicles.size() - 1; // default: most recently parked
+    for (size_t i = 0; i < m_freeVehicles.size(); ++i) {
+        if (m_freeVehicles[i].model == model) { pick = i; break; }
+    }
+    CVehicle* v = m_freeVehicles[pick].vehicle;
+    m_freeVehicles.erase(m_freeVehicles.begin() + static_cast<std::ptrdiff_t>(pick));
+    return v;
+}
+
+void RemotePedManager::MaintainParkedVehicles() {
+    for (size_t i = 0; i < m_freeVehicles.size();) {
+        if (PlaceParkedVehicle(m_freeVehicles[i].vehicle, m_localX, m_localY)) {
+            ++i;
+        } else {
+            m_freeVehicles.erase(m_freeVehicles.begin() + static_cast<std::ptrdiff_t>(i)); // stale pointer
+        }
+    }
+}
+
+void RemotePedManager::Rebalance(unsigned long long now) {
+    if (!m_haveLocal) return;
+    if (now - m_lastRebalanceMs < kRebalanceEveryMs) return;
+    m_lastRebalanceMs = now;
+
+    const float out2 = kStreamOutRadius * kStreamOutRadius;
+    for (auto& kv : m_avatars) {
+        RemoteAvatar& a = kv.second;
+        if (!a.ped && !a.vehicle) continue;
+        const float dx = a.toX - m_localX;
+        const float dy = a.toY - m_localY;
+        if (dx * dx + dy * dy <= out2) continue;
+        // Out of range: free the game entity, keep only the record.
+        if (a.ped) {
+            HideOldPed(a.ped);
+            a.ped = nullptr;
+        }
+        if (a.vehicle) {
+            ParkVehicle(a.vehicle, a.vehicleModel);
+            a.vehicle = nullptr;
+            a.vehicleModel = -1;
+        }
+    }
+}
+
 void RemotePedManager::SetDamageDetectedCallback(std::function<void(uint32_t, float, float)> cb) {
     m_damageDetectedCallback = std::move(cb);
 }
@@ -619,7 +936,8 @@ void RemotePedManager::MarkDisconnected(uint32_t playerId) {
         RetirePed(it->second.ped);
         log::Info("RemotePedManager: player %u disconnected, ped left to the game's own death/cleanup logic", playerId);
     } else if (it->second.vehicle) {
-        log::Info("RemotePedManager: player %u disconnected while driving - vehicle left parked", playerId);
+        ParkVehicle(it->second.vehicle, it->second.vehicleModel);
+        log::Info("RemotePedManager: player %u disconnected while driving - vehicle recycled", playerId);
     }
 
     m_avatars.erase(it);

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <vector>
 
 #include "ao/Protocol.h"
 
@@ -145,6 +146,10 @@ public:
     // either, and no forced explosion.
     void MarkDisconnected(uint32_t playerId);
 
+    // Where the local player is (poll thread, every iteration). Used to decide
+    // which remote players are close enough to get a game entity at all.
+    void SetLocalPosition(float x, float y, bool valid);
+
     // Fired (from whichever thread calls Tick(), i.e. the polling thread)
     // whenever a remote avatar ped's health or armour is observed to have
     // dropped since the last authoritative PlayerState - see the "Damage
@@ -171,6 +176,11 @@ public:
     bool SpawnStandaloneVehicle(int32_t modelId, float x, float y, float z);
 
 private:
+    struct ParkedVehicle {
+        CVehicle* vehicle = nullptr;
+        int       model   = -1;
+    };
+
     struct RemoteAvatar {
         CPed*     ped     = nullptr; // non-null while on foot
         CVehicle* vehicle = nullptr; // non-null while driving
@@ -201,6 +211,19 @@ private:
     void      RetirePed(CPed* ped);
     void      HideOldPed(CPed* ped); // teleport-then-kill, for ped->vehicle switch only - see .cpp
     void      ResetInterpolation(RemoteAvatar& avatar, float x, float y, float z, float heading, unsigned long long nowMs);
+
+    bool      ShouldMaterialize(const proto::PlayerState& s, unsigned long long now);
+    void      ParkVehicle(CVehicle* v, int model);
+    CVehicle* AcquireParkedVehicle(int model);
+    void      MaintainParkedVehicles();
+    void      Rebalance(unsigned long long now);
+
+    std::vector<ParkedVehicle> m_freeVehicles;   // recycled vehicles, parked out of sight
+    int                        m_createdVehicles = 0; // vehicles ever created (cannot be deleted)
+    float                      m_localX = 0.0f, m_localY = 0.0f;
+    bool                       m_haveLocal = false;
+    unsigned long long         m_lastSpawnMs = 0;
+    unsigned long long         m_lastRebalanceMs = 0;
 
     std::unordered_map<uint32_t, RemoteAvatar> m_avatars; // playerId -> current avatar
     std::function<void(uint32_t, float, float)> m_damageDetectedCallback;
