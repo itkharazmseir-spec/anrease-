@@ -222,6 +222,7 @@ private:
     int                        m_createdVehicles = 0; // vehicles ever created (cannot be deleted)
     float                      m_localX = 0.0f, m_localY = 0.0f;
     bool                       m_haveLocal = false;
+    unsigned long long         m_firstValidMs = 0;
     unsigned long long         m_lastSpawnMs = 0;
     unsigned long long         m_lastRebalanceMs = 0;
 

@@ -287,6 +287,7 @@ constexpr unsigned long long kMinSpawnGapMs    = 200;
 constexpr unsigned long long kRebalanceEveryMs = 500;
 constexpr DWORD kMainThreadTimeoutMs = 1500;
 constexpr float kParkedAltitude = 900.0f;
+constexpr unsigned long long kSpawnGraceMs = 4000; // wait after the local player first exists
 
 // CPhysical::m_vecMoveSpeed / m_vecTurnSpeed and CVehicle::m_fHealth, offsets
 // verified against plugin-sdk (VALIDATE_OFFSET in CPhysical.h / CVehicle.h).
@@ -849,9 +850,16 @@ void RemotePedManager::SetLocalPosition(float x, float y, bool valid) {
     m_localX = x;
     m_localY = y;
     m_haveLocal = valid;
+    // The game's pools/streaming are only trustworthy once the local player
+    // exists in the world. Remember when that first became true.
+    if (valid && m_firstValidMs == 0) m_firstValidMs = NowMs();
+    if (!valid) m_firstValidMs = 0; // loading screen / new game: pause spawning again
 }
 
 bool RemotePedManager::ShouldMaterialize(const proto::PlayerState& s, unsigned long long now) {
+    // Never touch the game's pools while it is still loading (this is what
+    // crashed instantly at start-up when the bots were already online).
+    if (!m_haveLocal || m_firstValidMs == 0 || now - m_firstValidMs < kSpawnGraceMs) return false;
     if (m_haveLocal) {
         const float dx = s.x - m_localX;
         const float dy = s.y - m_localY;
