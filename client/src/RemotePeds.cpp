@@ -112,10 +112,14 @@ constexpr int kModelPlayerCJ    = 0; // MODEL_PLAYER
 constexpr int kModelCutsceneCJ  = 1; // MODEL_CSPLAY
 
 unsigned int ResolveRemotePedModel(int32_t requestedPedModel) {
-    if (requestedPedModel == kModelPlayerCJ || requestedPedModel == kModelCutsceneCJ) {
-        return static_cast<unsigned int>(requestedPedModel);
-    }
-    return kRemotePedModel;
+    // 2026-12-11: WER crash report (gta_sa.exe+0x1E50EC, c0000005) is inside
+    // CPed::SetModelIndex, reading the ped-stats table entry of the model.
+    // Model 1 (CSPLAY) is not resident in a normal session, so its model info
+    // has no valid stat type -> access violation, which the game's own
+    // exception handling turns into a hard crash even inside our __try.
+    // Only model 0 (CJ) is guaranteed to be loaded, so always use it.
+    (void)requestedPedModel;
+    return static_cast<unsigned int>(kModelPlayerCJ);
 }
 
 CPed* AddPed_RGL(ePedType pedType, unsigned int modelIndex, const CVector& pos, bool makeWander) {
