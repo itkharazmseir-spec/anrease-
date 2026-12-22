@@ -110,6 +110,18 @@ public:
         return job.state == 2 && job.failed == 0;
     }
 
+    // 2026-12-22: per-frame callback. Runs on the game's main thread every
+    // time the main loop calls PeekMessageA (once per frame, right before the
+    // game processes and renders that frame). Remote players are moved from
+    // here, so their rendered position is updated every frame instead of
+    // every 50 ms from the background thread (that was the visible stutter).
+    static void SetFrameCallback(void (*fn)()) { St().frameFn = fn; }
+
+    static bool IsMainThread() {
+        State& s = St();
+        return s.installed && s.mainTid != 0 && GetCurrentThreadId() == s.mainTid;
+    }
+
 private:
     static constexpr int kQueueSize = 64;
 
@@ -132,6 +144,8 @@ private:
         DWORD hookCalls = 0;
         DWORD firstCaller = 0;
         PeekFn orig = nullptr;
+        void (*frameFn)() = nullptr;
+        bool inFrame = false;
         bool installed = false;
     };
 
@@ -168,6 +182,13 @@ private:
             j->fn(j->ctx);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             j->failed = 1;
+        }
+    }
+
+    static void RunFrameSafe(void (*fn)()) {
+        __try {
+            fn();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
 
@@ -211,6 +232,11 @@ private:
                 RunJobSafe(j);
                 j->state = 2;
                 SetEvent(j->done);
+            }
+            if (s.frameFn && !s.inFrame) {
+                s.inFrame = true;
+                RunFrameSafe(s.frameFn);
+                s.inFrame = false;
             }
         }
         return r;

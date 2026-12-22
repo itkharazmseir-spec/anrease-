@@ -1,5 +1,7 @@
 #include "LocalPlayer.h"
 
+#include <cmath>
+
 #include "ao/GameAddrs.h"
 #include "CPlayerPed.h"
 #include "CVehicle.h"
@@ -196,6 +198,18 @@ void LocalPlayer::Update() {
         if (veh) {
             s.inVehicle    = true;
             s.vehicleModel = veh->m_nModelIndex;
+            // 2026-12-22: send the VEHICLE's heading while driving. The
+            // driver ped's m_fHeadingCurrent is not kept in sync with the car,
+            // so remote cars used to point the wrong way / not turn.
+            // CPlaceable::m_matrix (+0x14) -> CMatrix::up (+0x10) is the
+            // forward vector; heading = atan2(-fwd.x, fwd.y) (same formula as
+            // the game's CPlaceable::GetHeading).
+            const float* m = *reinterpret_cast<float* const*>(reinterpret_cast<const char*>(veh) + 0x14);
+            if (m) {
+                const float fx = m[4];
+                const float fy = m[5];
+                if (fx * fx + fy * fy > 1e-6f) s.headingRad = std::atan2(-fx, fy);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         m_snapshot = PlayerSnapshot{}; // valid = false

@@ -557,4 +557,97 @@ inline bool RequestAndWaitForModel(int modelId, unsigned timeoutMs = 2000) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 2026-12-22: REMOTE DRIVER VISIBLE IN THE CAR + NATURAL WALKING.
+//
+// Found with Ghidra in this exact RGL gta_sa.exe (sha256 cd885d84...). The
+// method: CTask::GetTaskType() of every task is a 6-byte "mov eax,<type>; ret"
+// whose address sits in that task's vtable, so the vtable of a known task type
+// can be found by value, and from the vtable its constructor/destructor/
+// ProcessPed. Then the callers of those were checked against gta-reversed.
+//
+//  * CCarEnterExit::SetPedInCarDirect(CPed*, CVehicle*, int seat, bool driver)
+//    __cdecl, 0x00650AA0 (1.0 US: 0x650280). Evidence: its body constructs the
+//    task whose GetTaskType returns 812 (CTaskSimpleCarSetPedInAsDriver, ctor
+//    0x647900, layout +0x10 vehicle/+0x14 utility/+0x18..0x1A flags exactly as
+//    gta-reversed), sets m_bWarpingInToCar (+0x18) = 1, calls that task's own
+//    ProcessPed (vtable slot 7 = 0x64C170) on arg1, then
+//    "new(0x24) CTaskComplexCarDrive" and CTaskManager::SetTask(task, 3) on
+//    [arg1+0x47C]+4 (CPed::m_pIntelligence -> task manager), and finally the
+//    task dtor 0x647990. That is gta-reversed's SetPedInCarDirect line for line.
+//    The first 6 bytes are this build's obfuscation stub (jmp [0x14B9D78]).
+//
+//  * CTaskSimpleCarSetPedOut (GetTaskType 816, vtable 0x0086FEF0):
+//      ctor  __thiscall(CVehicle*, int targetDoor, bool switchOffEngine) 0x006480D0
+//            (ret 0Ch; fields +8 vehicle, +0xC door, +0x10..+0x15 flags)
+//      ProcessPed __thiscall(CPed*)  0x00648530  (vtable slot 7)
+//      dtor  __thiscall()            0x00648170
+//    Used exactly like the game's own "warp char from car" script handler
+//    (0x47A9xx): ctor -> ProcessPed(ped) -> dtor, then set the ped position.
+//
+//  * CTaskComplexGoToPointAndStandStill (GetTaskType 903, vtable 0x00870DE0)
+//      ctor __thiscall(int moveState, const CVector& target, float radius,
+//                      float moveStateRadius, bool overshoot, bool stopExactly)
+//      0x00668940, ret 18h, size 0x28 (the derived "Timed" task's ctor at
+//      0x668E00 calls it with exactly these six arguments and then writes its
+//      own fields from +0x28 on).
+//  * CTask::operator new(size)  __cdecl 0x0061ADC0 (task pool allocator - the
+//    one SetPedInCarDirect above uses for its 0x24-byte task).
+//  * CTaskManager::SetTask(CTask*, int slot, bool) __thiscall 0x00682310.
+//
+// Every one of these is fingerprinted below; a mismatch disables the feature
+// (the old behaviour is used instead), it never calls into unknown code.
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kAddr_SetPedInCarDirect_RGL = 0x00650AA0;
+constexpr std::uintptr_t kAddr_SetPedOutCtor_RGL     = 0x006480D0;
+constexpr std::uintptr_t kAddr_SetPedOutProcess_RGL  = 0x00648530;
+constexpr std::uintptr_t kAddr_SetPedOutDtor_RGL     = 0x00648170;
+constexpr std::uintptr_t kAddr_GoToPointCtor_RGL     = 0x00668940;
+constexpr std::uintptr_t kAddr_TaskNew_RGL           = 0x0061ADC0;
+constexpr std::uintptr_t kAddr_TaskManagerSetTask_RGL= 0x00682310;
+
+constexpr int kOffPedIntelligence   = 0x47C; // CPed::m_pIntelligence (confirmed in 0x650AA0)
+constexpr int kTaskSlotPrimary      = 3;     // TASK_PRIMARY_PRIMARY (as SetPedInCarDirect uses)
+constexpr int kTargetDoorDriver     = 10;    // TARGET_DOOR_FRONT_LEFT
+constexpr int kPedMoveWalk          = 4;     // PEDMOVE_WALK
+constexpr int kPedMoveRun           = 6;     // PEDMOVE_RUN
+constexpr int kPedMoveSprint        = 7;     // PEDMOVE_SPRINT
+constexpr unsigned kGoToTaskSize    = 0x28;
+
+inline bool MatchCodeBytes(std::uintptr_t addr, const unsigned char* expected, std::size_t n) {
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(addr), expected, n) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool VerifyCarSeatFingerprints() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    static const unsigned char kInCar[] = {0xFF,0x25,0x78,0x9D,0x4B,0x01, 0x6A,0xFF, 0x68,0x26,0x3B,0x84,0x00, 0x50, 0x8A,0x44,0x24,0x1C};
+    static const unsigned char kOutCtor[] = {0x6A,0xFF, 0xE9,0xAF,0x13,0xE6,0xFF, 0x64,0xA1,0x00,0x00,0x00,0x00};
+    static const unsigned char kOutProc[] = {0xFF,0x25,0x7C,0x9D,0x4B,0x01, 0x6A,0xFF, 0x68,0xE6,0x30,0x84,0x00, 0x50};
+    static const unsigned char kOutDtor[] = {0x6A,0xFF, 0x68,0xB8,0x30,0x84,0x00, 0x64,0xA1,0x00,0x00,0x00,0x00};
+    const bool ok = MatchCodeBytes(kAddr_SetPedInCarDirect_RGL, kInCar, sizeof(kInCar)) &&
+                    MatchCodeBytes(kAddr_SetPedOutCtor_RGL, kOutCtor, sizeof(kOutCtor)) &&
+                    MatchCodeBytes(kAddr_SetPedOutProcess_RGL, kOutProc, sizeof(kOutProc)) &&
+                    MatchCodeBytes(kAddr_SetPedOutDtor_RGL, kOutDtor, sizeof(kOutDtor));
+    cached = ok ? 1 : 0;
+    return ok;
+}
+
+inline bool VerifyWalkTaskFingerprints() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    static const unsigned char kGoTo[] = {0x53,0x55,0x56,0x57, 0x8B,0xF1, 0xE8,0x85,0x22,0xFB,0xFF};
+    static const unsigned char kNew[]  = {0x8B,0x0D,0x28,0x6B,0xB7,0x00, 0xE9,0x55,0xFF,0xFF,0xFF};
+    static const unsigned char kSet[]  = {0x53, 0x8B,0x5C,0x24,0x08, 0x85,0xDB, 0x56, 0x57, 0x8B,0x7C,0x24,0x14, 0x8B,0xF1};
+    const bool ok = MatchCodeBytes(kAddr_GoToPointCtor_RGL, kGoTo, sizeof(kGoTo)) &&
+                    MatchCodeBytes(kAddr_TaskNew_RGL, kNew, sizeof(kNew)) &&
+                    MatchCodeBytes(kAddr_TaskManagerSetTask_RGL, kSet, sizeof(kSet));
+    cached = ok ? 1 : 0;
+    return ok;
+}
+
 } // namespace ao

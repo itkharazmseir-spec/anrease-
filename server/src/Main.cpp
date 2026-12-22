@@ -239,6 +239,8 @@ constexpr uint32_t kPosLogIntervalMs = 5000;
 // not borderline cases.
 constexpr float kMaxOnFootSpeedMps  = 20.0f;
 constexpr float kMaxVehicleSpeedMps = 90.0f;
+constexpr uint32_t kSpeedCheckMinWindowMs = 300;  // see HandlePlayerState (2026-12-22)
+constexpr float    kSpeedCheckSlackUnits  = 2.0f;
 // If more real time than this has passed since the last accepted update,
 // the gap itself explains any distance (lag spike, brief stall) - skip the
 // speed check entirely for that one update rather than comparing across a
@@ -488,7 +490,16 @@ void HandlePlayerState(ENetHost* host, ENetPeer* peer, const uint8_t* data, size
             const bool wasOrIsInVehicle =
                 state.vehicleModel != -1 || it->second.lastState.vehicleModel != -1;
             const float maxSpeed = wasOrIsInVehicle ? kMaxVehicleSpeedMps : kMaxOnFootSpeedMps;
-            const float maxDist = maxSpeed * (static_cast<float>(dtMs) / 1000.0f);
+            // 2026-12-22: packets often arrive in bursts (two or three within
+            // a few ms after a short network hiccup), so the server-side gap
+            // can be 5 ms for a real 50 ms step. Measuring against that gap
+            // rejected normal walking ("moved 0.2 units in 9 ms") and every
+            // rejected update is a missing frame for everyone else = jerky
+            // remote players. Allow at least kSpeedCheckMinWindowMs worth of
+            // movement plus a small fixed slack; a real teleport/speed hack
+            // (tens or hundreds of metres) is still caught.
+            const uint32_t windowMs = dtMs < kSpeedCheckMinWindowMs ? kSpeedCheckMinWindowMs : dtMs;
+            const float maxDist = maxSpeed * (static_cast<float>(windowMs) / 1000.0f) + kSpeedCheckSlackUnits;
 
             if (dist > maxDist) {
                 // Before rejecting outright: did the PREVIOUS rejected

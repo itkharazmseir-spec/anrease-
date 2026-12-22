@@ -9,6 +9,8 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <mutex>
 #include <utility>
 #include <windows.h>
 
@@ -350,241 +352,692 @@ void VehicleJobFn(void* p) {
     j->result = TryCreateCarForScript_RGL(j->model, CVector(j->x, j->y, j->z), /*doMissionCleanup=*/0);
 }
 
-} // namespace
+// ---------------------------------------------------------------------------
+// 2026-12-22: game-object helpers for the per-frame update. Each holds only
+// POD data plus __try, so they are MSVC C2712-safe. All of them are meant to
+// be called on the game's main thread (FrameUpdate); see RemotePeds.h.
+// ---------------------------------------------------------------------------
+constexpr std::ptrdiff_t kOffVehicleDriver = 0x460; // CVehicle::m_pDriver (plugin-sdk VALIDATE_OFFSET)
+constexpr double kMinInterpDelayMs = 60.0;
+constexpr double kMaxInterpDelayMs = 300.0;
+constexpr double kMaxExtrapolateMs = 150.0;
 
-void RemotePedManager::ResetInterpolation(RemoteAvatar& avatar, float x, float y, float z, float heading, unsigned long long nowMs) {
-    // "from" == "to" and a zero-length window means Tick()'s very next call
-    // just renders (x, y, z, heading) exactly - no stale old position to
-    // blend away from right after a fresh spawn or a ped/vehicle switch.
-    avatar.fromX = avatar.toX = x;
-    avatar.fromY = avatar.toY = y;
-    avatar.fromZ = avatar.toZ = z;
-    avatar.fromHeading = avatar.toHeading = heading;
-    avatar.fromTimeMs = avatar.toTimeMs = nowMs;
+void HideOldPed(CPed* ped) {
+    if (!ped) return;
+    __try {
+        CVector& pos = ped->GetPosition();
+        pos.z -= 1000.0f;
+        ped->m_fHealth = 0.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
-CPed* RemotePedManager::SpawnPed(const proto::PlayerState& state) {
-    CPed* ped = nullptr;
+void RetirePed(CPed* ped) {
+    if (!ped) return;
+    __try {
+        ped->m_fHealth = 0.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
-    // See RemotePeds.h for the full risk disclosure, and MainThreadGuard.h
-    // for the crash-fix design/revision history: AllThreadsSuspendGuard
-    // suspends every OTHER thread in the process for just this one call, so
-    // there is provably nothing else touching the pool while we insert into
-    // it - this is what actually closes the race a real, confirmed crash
-    // exposed (see MainThreadGuard.h; a first attempt that suspended only
-    // one assumed "main" thread did not actually fix it in real testing).
-    // The __try/__except itself lives inside TryAddPed_RGL (see above)
-    // rather than here, because a __try/__except cannot share a function
-    // with a C++ object that has a destructor, like this guard (MSVC error
-    // C2712 - a real build failure this caused the first time this was
-    // compiled with real MSVC, not just mingw).
+bool WritePedPose(CPed* ped, float x, float y, float z, float heading) {
+    if (!ped) return false;
+    __try {
+        ped->GetPosition() = CVector(x, y, z);
+        SetHeading_RGL(ped, heading);
+        ped->m_fHeadingCurrent = heading;
+        float* mv = reinterpret_cast<float*>(reinterpret_cast<char*>(ped) + kOffMoveSpeed);
+        mv[0] = mv[1] = 0.0f; // horizontal motion comes from us; keep gravity's z
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool WritePedHealth(CPed* ped, float hp, float ar) {
+    if (!ped) return false;
+    __try {
+        ped->m_fHealth = hp;
+        ped->m_fArmour = ar;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadPedHealth(CPed* ped, float* hp, float* ar) {
+    if (!ped) return false;
+    __try {
+        *hp = ped->m_fHealth;
+        *ar = ped->m_fArmour;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Position + heading + velocity. The velocity (m/s converted to the game's
+// "units per 1/50 s" move speed) makes wheels turn and the engine sound
+// match; the position is still overwritten every frame, so physics can never
+// drift the car away. Turn speed is zeroed and health kept full, as before.
+bool WriteVehiclePose(CVehicle* v, float x, float y, float z, float heading,
+                      float vx, float vy, float vz) {
+    if (!v) return false;
+    __try {
+        v->GetPosition() = CVector(x, y, z);
+        SetHeading_RGL(v, heading);
+        char* base = reinterpret_cast<char*>(v);
+        float* mv = reinterpret_cast<float*>(base + kOffMoveSpeed);
+        float* tv = reinterpret_cast<float*>(base + kOffTurnSpeed);
+        mv[0] = vx / 50.0f;
+        mv[1] = vy / 50.0f;
+        mv[2] = vz / 50.0f;
+        tv[0] = tv[1] = tv[2] = 0.0f;
+        *reinterpret_cast<float*>(base + kOffVehicleHealth) = 1000.0f;
+        // Locked (DOORLOCK_LOCKED = 2): our own player cannot open it and
+        // drag the remote driver out of a car that is really someone else's.
+        v->m_eDoorLock = static_cast<decltype(v->m_eDoorLock)>(2);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool VehicleHasDriver(CVehicle* v) {
+    if (!v) return false;
+    __try {
+        return *reinterpret_cast<void**>(reinterpret_cast<char*>(v) + kOffVehicleDriver) != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true; // unreadable: treat as "do not reuse"
+    }
+}
+
+bool PedIsInThisVehicle(CPed* ped, CVehicle* v) {
+    if (!ped || !v) return false;
+    __try {
+        return ped->bInVehicle && ped->m_pVehicle == v;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+using SetPedInCarDirectFn = void(__cdecl*)(CPed*, CVehicle*, int, bool);
+using TaskSetPedOutCtorFn = void*(__thiscall*)(void*, CVehicle*, int, bool);
+using TaskProcessPedFn    = bool(__thiscall*)(void*, CPed*);
+using TaskDtorFn          = void(__thiscall*)(void*);
+using TaskNewFn           = void*(__cdecl*)(unsigned int);
+using GoToCtorFn          = void*(__thiscall*)(void*, int, const float*, float, float, bool, bool);
+using SetTaskFn           = void(__thiscall*)(void*, void*, int, bool);
+
+bool CallSetPedInCarDirect(CPed* ped, CVehicle* v) {
+    if (!VerifyCarSeatFingerprints()) return false;
+    auto fn = reinterpret_cast<SetPedInCarDirectFn>(kAddr_SetPedInCarDirect_RGL);
+    __try {
+        fn(ped, v, 0, true);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct TaskStorage {
+    alignas(8) unsigned char bytes[0x40];
+};
+
+// Same sequence as the game's own "warp char from car" script command:
+// construct CTaskSimpleCarSetPedOut on the stack, ProcessPed, destruct.
+bool CallSetPedOut(CPed* ped, CVehicle* v) {
+    if (!VerifyCarSeatFingerprints()) return false;
+    auto ctor = reinterpret_cast<TaskSetPedOutCtorFn>(kAddr_SetPedOutCtor_RGL);
+    auto proc = reinterpret_cast<TaskProcessPedFn>(kAddr_SetPedOutProcess_RGL);
+    auto dtor = reinterpret_cast<TaskDtorFn>(kAddr_SetPedOutDtor_RGL);
+    TaskStorage task;
+    std::memset(&task, 0, sizeof(task));
+    __try {
+        ctor(&task, v, kTargetDoorDriver, false);
+        proc(&task, ped);
+        dtor(&task); // unregisters the vehicle reference the ctor took
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool CallGoToPoint(CPed* ped, int moveState, float tx, float ty, float tz) {
+    if (!VerifyWalkTaskFingerprints()) return false;
+    auto taskNew = reinterpret_cast<TaskNewFn>(kAddr_TaskNew_RGL);
+    auto ctor    = reinterpret_cast<GoToCtorFn>(kAddr_GoToPointCtor_RGL);
+    auto setTask = reinterpret_cast<SetTaskFn>(kAddr_TaskManagerSetTask_RGL);
+    float target[3] = {tx, ty, tz};
+    __try {
+        char* intel = *reinterpret_cast<char**>(reinterpret_cast<char*>(ped) + kOffPedIntelligence);
+        if (!intel) return false;
+        void* task = taskNew(kGoToTaskSize);
+        if (!task) return false;
+        ctor(task, moveState, target, /*radius=*/0.5f, /*moveStateRadius=*/0.0f, false, false);
+        setTask(intel + 4, task, kTaskSlotPrimary, false);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct Pose {
+    float x, y, z, h;
+    float vx, vy, vz;
+};
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+
+RemotePedManager::RemotePedManager() = default;
+
+void RemotePedManager::SetDamageDetectedCallback(std::function<void(uint32_t, float, float)> cb) {
+    m_damageDetectedCallback = std::move(cb);
+}
+
+// ---- polling thread --------------------------------------------------------
+
+void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
+    Inbound in;
+    in.state = state;
+    in.arrivalMs = NowMs();
+    in.leave = false;
+    std::lock_guard<std::mutex> lock(m_inMutex);
+    if (m_inbox.size() < 4096) m_inbox.push_back(in);
+}
+
+void RemotePedManager::MarkDisconnected(uint32_t playerId) {
+    Inbound in{};
+    in.state.playerId = playerId;
+    in.arrivalMs = NowMs();
+    in.leave = true;
+    std::lock_guard<std::mutex> lock(m_inMutex);
+    m_inbox.push_back(in);
+}
+
+void RemotePedManager::SetLocalPosition(float x, float y, bool valid) {
+    std::lock_guard<std::mutex> lock(m_inMutex);
+    m_inLocalX = x;
+    m_inLocalY = y;
+    m_inLocalValid = valid;
+}
+
+void RemotePedManager::Tick() {
+    std::vector<DamageOut> out;
     {
-        PedJob job{ResolveRemotePedModel(state.pedModel), state.x, state.y, state.z, nullptr};
-        if (MainThreadDispatch::Active()) {
-            // Runs between two frames on the game's own thread. On timeout the
-            // job is guaranteed not to run later; the next packet just retries.
-            if (!MainThreadDispatch::RunBlocking(PedJobFn, &job, kMainThreadTimeoutMs)) {
-                return nullptr;
-            }
-        } else {
-            // Hook not available: old behaviour (suspend every other thread).
-            AllThreadsSuspendGuard suspendGuard;
-            PedJobFn(&job);
-        }
-        ped = job.result;
+        std::lock_guard<std::mutex> lock(m_outMutex);
+        out.swap(m_damageOut);
+    }
+    if (m_damageDetectedCallback) {
+        for (const DamageOut& d : out) m_damageDetectedCallback(d.id, d.hp, d.ar);
+    }
+    // Fallback only: if the game's main loop is not calling our hook (hook
+    // not installed, loading screen), keep things working from here.
+    if (!MainThreadDispatch::Active()) {
+        FrameUpdate();
+    }
+}
+
+// ---- main thread -----------------------------------------------------------
+
+void RemotePedManager::FrameUpdate() {
+    std::unique_lock<std::mutex> frame(m_frameMutex, std::try_to_lock);
+    if (!frame.owns_lock()) return;
+
+    std::vector<Inbound> in;
+    float lx, ly;
+    bool lv;
+    {
+        std::lock_guard<std::mutex> lock(m_inMutex);
+        in.swap(m_inbox);
+        lx = m_inLocalX;
+        ly = m_inLocalY;
+        lv = m_inLocalValid;
     }
 
-    if (!ped) {
-        log::Error("RemotePedManager: AddPed returned null (or crashed and "
-                   "was caught) for player %u - fingerprint mismatch, out of "
-                   "pool slots, or the race this project's thread-suspend "
-                   "guard is meant to close still occurred", state.playerId);
+    const unsigned long long now = NowMs();
+    m_localX = lx;
+    m_localY = ly;
+    m_haveLocal = lv;
+    if (lv && m_firstValidMs == 0) m_firstValidMs = now;
+    if (!lv) m_firstValidMs = 0; // loading screen / new game: pause spawning
+
+    for (const Inbound& item : in) {
+        if (item.leave) {
+            Disconnect(item.state.playerId);
+        } else {
+            ApplyState(item.state, item.arrivalMs, now);
+        }
+    }
+
+    Rebalance(now);
+    if (now - m_lastParkedMs >= 250) {
+        m_lastParkedMs = now;
+        MaintainParkedVehicles();
+    }
+
+    for (auto& kv : m_avatars) {
+        Render(kv.first, kv.second, now);
+    }
+}
+
+double RemotePedManager::TimelineTime(RemoteAvatar& a, uint32_t tickMs, unsigned long long arrivalMs) {
+    const double arrival = static_cast<double>(arrivalMs);
+    if (!a.haveTick) {
+        a.haveTick = true;
+        a.lastTick = tickMs;
+        a.tickUnwrapped = 0.0;
+        a.lastArrival = arrivalMs;
+        a.lastT = arrival;
+        return arrival;
+    }
+
+    const int32_t dTick = static_cast<int32_t>(tickMs - a.lastTick);
+    const double dArr = arrival - static_cast<double>(a.lastArrival);
+    a.lastTick = tickMs;
+    a.lastArrival = arrivalMs;
+    a.tickUnwrapped += static_cast<double>(dTick);
+
+    // Is tickMs really milliseconds? (old bots send a packet counter)
+    if (a.tickMode == 0 && dArr >= 0.0 && dArr < 2000.0) {
+        a.sumArrival += dArr;
+        a.sumTick += static_cast<double>(dTick);
+        if (a.sumArrival >= 1500.0) {
+            a.tickMode = (std::fabs(a.sumTick - a.sumArrival) < 0.25 * a.sumArrival) ? 1 : 2;
+        }
+    }
+
+    const double gap = (a.tickMode == 1) ? static_cast<double>(dTick) : dArr;
+    if (gap >= 5.0 && gap <= 500.0) a.gapEma += 0.1 * (gap - a.gapEma);
+
+    double t;
+    if (a.tickMode == 1) {
+        // offset = smallest one-way "arrival - send" seen; drifts up slowly
+        // (10 ms per second) so a lasting route change is followed.
+        const double sample = arrival - a.tickUnwrapped;
+        if (!a.haveOffset || sample < a.offset) {
+            a.offset = sample;
+            a.haveOffset = true;
+        } else {
+            const double up = (dArr > 0.0 ? dArr : 0.0) * 0.01;
+            a.offset += (sample - a.offset < up) ? (sample - a.offset) : up;
+        }
+        t = a.tickUnwrapped + a.offset;
+    } else {
+        // cadence smoothing of arrival times
+        const double expected = a.lastT + a.gapEma;
+        t = expected + 0.2 * (arrival - expected);
+        if (std::fabs(arrival - expected) > 400.0) t = arrival;
+    }
+    if (t < a.lastT + 1.0) t = a.lastT + 1.0;
+
+    double jit = arrival - t;
+    if (jit < 0.0) jit = 0.0;
+    if (jit > 500.0) jit = 500.0;
+    a.jitterEma += 0.1 * (jit - a.jitterEma);
+    a.lastT = t;
+    return t;
+}
+
+void RemotePedManager::ApplyState(const proto::PlayerState& st, unsigned long long arrivalMs, unsigned long long now) {
+    RemoteAvatar& a = m_avatars[st.playerId];
+    const double t = TimelineTime(a, st.tickMs, arrivalMs);
+
+    if (!a.snaps.empty()) {
+        const Snap& last = a.snaps.back();
+        const float dx = st.x - last.x, dy = st.y - last.y, dz = st.z - last.z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float maxJump = (st.vehicleModel >= 0 || last.veh >= 0) ? 150.0f : 40.0f;
+        if (dist > maxJump || t - last.t > 2000.0) {
+            a.snaps.clear(); // teleport / long gap: do not slide across the map
+            a.lastRenderT = 0.0;
+        }
+    }
+    Snap s;
+    s.t = t;
+    s.x = st.x; s.y = st.y; s.z = st.z; s.h = st.headingRad;
+    s.veh = st.vehicleModel;
+    a.snaps.push_back(s);
+    while (a.snaps.size() > 64) a.snaps.pop_front();
+
+    a.health = st.health;
+    a.armour = st.armour;
+
+    if (!a.ped && !a.vehicle) {
+        if (!ShouldMaterialize(st, now)) return;
+    }
+    EnsureRepresentation(st.playerId, a, st);
+}
+
+void RemotePedManager::EnsureRepresentation(uint32_t id, RemoteAvatar& a, const proto::PlayerState& st) {
+    const bool onMain = MainThreadDispatch::IsMainThread();
+    const bool canSeat = onMain && VerifyCarSeatFingerprints();
+    const bool wantsVehicle = st.vehicleModel >= 0;
+
+    if (wantsVehicle) {
+        if (a.vehicle && a.vehicleModel != st.vehicleModel) {
+            TakePedOutOfVehicle(a);
+            ParkVehicle(a.vehicle, a.vehicleModel);
+            a.vehicle = nullptr;
+            a.vehicleModel = -1;
+        }
+        if (!a.vehicle) {
+            a.vehicle = SpawnVehicle(st);
+            if (!a.vehicle) return; // budget used / failed: stays as it is
+            a.vehicleModel = st.vehicleModel;
+            a.pedInVehicle = false;
+            WriteVehiclePose(a.vehicle, st.x, st.y, st.z, st.headingRad, 0.0f, 0.0f, 0.0f);
+        }
+        if (canSeat) {
+            if (!a.ped) {
+                a.ped = SpawnPed(st);
+                if (a.ped) WritePedHealth(a.ped, st.health, st.armour);
+            }
+            if (a.ped && !a.pedInVehicle && !PutPedInVehicle(a)) {
+                log::Error("RemotePedManager: could not seat player %u in their vehicle - "
+                           "showing the vehicle only", id);
+                HideOldPed(a.ped);
+                a.ped = nullptr;
+            }
+        } else if (a.ped) {
+            // Seat functions unavailable: old behaviour (vehicle only).
+            HideOldPed(a.ped);
+            a.ped = nullptr;
+            a.pedInVehicle = false;
+        }
+    } else {
+        if (a.vehicle) {
+            TakePedOutOfVehicle(a);
+            ParkVehicle(a.vehicle, a.vehicleModel);
+            a.vehicle = nullptr;
+            a.vehicleModel = -1;
+        }
+        if (!a.ped) {
+            a.ped = SpawnPed(st);
+            a.moveState = 0;
+            a.lastTaskMs = 0;
+        }
+    }
+
+    if (a.ped) {
+        if (WritePedHealth(a.ped, st.health, st.armour)) {
+            a.lastKnownHealth = st.health;
+            a.lastKnownArmour = st.armour;
+        } else {
+            log::Error("RemotePedManager: stale ped pointer for player %u - will respawn", id);
+            a.ped = nullptr;
+            a.pedInVehicle = false;
+        }
+    }
+}
+
+bool RemotePedManager::PutPedInVehicle(RemoteAvatar& a) {
+    if (!a.ped || !a.vehicle) return false;
+    if (!CallSetPedInCarDirect(a.ped, a.vehicle)) return false;
+    a.pedInVehicle = PedIsInThisVehicle(a.ped, a.vehicle);
+    a.moveState = 0;
+    a.lastTaskMs = 0;
+    return a.pedInVehicle;
+}
+
+void RemotePedManager::TakePedOutOfVehicle(RemoteAvatar& a) {
+    if (!a.ped || !a.pedInVehicle || !a.vehicle) {
+        a.pedInVehicle = false;
+        return;
+    }
+    bool ok = MainThreadDispatch::IsMainThread() && CallSetPedOut(a.ped, a.vehicle);
+    if (ok && PedIsInThisVehicle(a.ped, a.vehicle)) ok = false;
+    a.pedInVehicle = false;
+    a.moveState = 0;
+    a.lastTaskMs = 0;
+    if (!ok) {
+        // Could not take it out cleanly: drop this ped (a fresh one is
+        // spawned on foot). The vehicle keeps it and is never reused (see
+        // AcquireParkedVehicle).
+        HideOldPed(a.ped);
+        a.ped = nullptr;
+    }
+}
+
+void RemotePedManager::ReleaseEntities(RemoteAvatar& a, bool playDeath) {
+    if (a.vehicle) {
+        TakePedOutOfVehicle(a);
+        ParkVehicle(a.vehicle, a.vehicleModel);
+        a.vehicle = nullptr;
+        a.vehicleModel = -1;
+    }
+    if (a.ped) {
+        if (playDeath) RetirePed(a.ped); else HideOldPed(a.ped);
+        a.ped = nullptr;
+    }
+    a.pedInVehicle = false;
+    a.moveState = 0;
+}
+
+void RemotePedManager::Disconnect(uint32_t id) {
+    auto it = m_avatars.find(id);
+    if (it == m_avatars.end()) return;
+    const bool wasDriving = it->second.vehicle != nullptr;
+    ReleaseEntities(it->second, /*playDeath=*/!wasDriving);
+    log::Info("RemotePedManager: player %u disconnected", id);
+    m_avatars.erase(it);
+}
+
+namespace {
+float LerpAngle(float a, float b, float f) {
+    return a + NormalizeAngleDelta(b - a) * f;
+}
+} // namespace
+
+void RemotePedManager::Render(uint32_t id, RemoteAvatar& a, unsigned long long now) {
+    if (!a.ped && !a.vehicle) return;
+    if (a.snaps.empty()) return;
+
+    double target = a.gapEma * 1.2 + a.jitterEma * 2.0 + 20.0;
+    if (target < kMinInterpDelayMs) target = kMinInterpDelayMs;
+    if (target > kMaxInterpDelayMs) target = kMaxInterpDelayMs;
+    double frameDt = a.lastFrameMs ? static_cast<double>(now - a.lastFrameMs) : 16.0;
+    if (frameDt > 200.0) frameDt = 200.0;
+    if (a.delayCur < 0.0) {
+        a.delayCur = target;
+    } else {
+        // change the delay slowly (10% of real time) so the avatar never
+        // visibly speeds up / slows down when the network gets better/worse
+        const double step = frameDt * 0.1;
+        const double diff = target - a.delayCur;
+        a.delayCur += (diff > step) ? step : ((diff < -step) ? -step : diff);
+    }
+    double rt = static_cast<double>(now) - a.delayCur;
+    if (rt < a.lastRenderT) rt = a.lastRenderT;
+    a.lastRenderT = rt;
+
+    // drop snapshots that are no longer needed (keep the pair around rt)
+    while (a.snaps.size() > 2 && a.snaps[1].t <= rt - 200.0) a.snaps.pop_front();
+
+    Pose p{};
+    const size_t n = a.snaps.size();
+    if (n == 1) {
+        const Snap& s = a.snaps[0];
+        p = Pose{s.x, s.y, s.z, s.h, 0.0f, 0.0f, 0.0f};
+    } else {
+        size_t i = 0;
+        while (i + 1 < n && a.snaps[i + 1].t <= rt) ++i;
+        const Snap& s0 = a.snaps[i + 1 < n ? i : n - 2];
+        const Snap& s1 = a.snaps[i + 1 < n ? i + 1 : n - 1];
+        const double span = s1.t - s0.t;
+        const float inv = span > 0.5 ? static_cast<float>(1000.0 / span) : 0.0f;
+        p.vx = (s1.x - s0.x) * inv;
+        p.vy = (s1.y - s0.y) * inv;
+        p.vz = (s1.z - s0.z) * inv;
+        if (rt <= s0.t) {
+            p = Pose{s0.x, s0.y, s0.z, s0.h, p.vx, p.vy, p.vz};
+        } else if (rt <= s1.t) {
+            const float f = static_cast<float>((rt - s0.t) / (span > 0.0 ? span : 1.0));
+            p.x = s0.x + (s1.x - s0.x) * f;
+            p.y = s0.y + (s1.y - s0.y) * f;
+            p.z = s0.z + (s1.z - s0.z) * f;
+            p.h = LerpAngle(s0.h, s1.h, f);
+        } else {
+            // next packet is late: keep moving a little, then hold
+            double ext = rt - s1.t;
+            if (ext > kMaxExtrapolateMs) ext = kMaxExtrapolateMs;
+            const float e = static_cast<float>(ext / 1000.0);
+            p.x = s1.x + p.vx * e;
+            p.y = s1.y + p.vy * e;
+            p.z = s1.z + p.vz * e;
+            p.h = s1.h;
+            if (rt - s1.t > kMaxExtrapolateMs) { p.vx = p.vy = p.vz = 0.0f; }
+        }
+    }
+
+    const double dtMs = frameDt;
+    a.lastFrameMs = now;
+
+    if (a.vehicle) {
+        if (!WriteVehiclePose(a.vehicle, p.x, p.y, p.z, p.h, p.vx, p.vy, p.vz)) {
+            log::Error("RemotePedManager: stale vehicle pointer for player %u - will respawn", id);
+            a.vehicle = nullptr;
+            a.vehicleModel = -1;
+            a.pedInVehicle = false;
+        }
+        // If the local game took the driver out (explosion, script...),
+        // seat it again with the next network update.
+        if (a.ped && a.pedInVehicle && !PedIsInThisVehicle(a.ped, a.vehicle)) {
+            a.pedInVehicle = false;
+        }
+        return; // the driver ped is carried by the vehicle itself
+    }
+
+    if (!a.ped) return;
+    if (!WritePedPose(a.ped, p.x, p.y, p.z, p.h)) {
+        log::Error("RemotePedManager: stale ped pointer for player %u - will respawn", id);
+        a.ped = nullptr;
+        return;
+    }
+
+    // ---- walking animation (main thread only) ----------------------------
+    const float raw = std::sqrt(p.vx * p.vx + p.vy * p.vy);
+    const float k = static_cast<float>(dtMs / 120.0);
+    a.speedEma += (raw - a.speedEma) * (k > 1.0f ? 1.0f : k);
+    const float sp = a.speedEma;
+    const int cur = a.moveState;
+    const float stopT   = (cur == 0) ? 0.6f : 0.3f;
+    const float runT    = (cur >= kPedMoveRun) ? 2.4f : 3.0f;
+    const float sprintT = (cur == kPedMoveSprint) ? 6.0f : 7.0f;
+    int want;
+    if (sp < stopT) want = 0;
+    else if (sp < runT) want = kPedMoveWalk;
+    else if (sp < sprintT) want = kPedMoveRun;
+    else want = kPedMoveSprint;
+
+    if (MainThreadDispatch::IsMainThread() &&
+        (want != cur || (want != 0 && now - a.lastTaskMs >= 300))) {
+        float tx = p.x, ty = p.y;
+        if (want != 0) {
+            float dx, dy;
+            if (raw > 0.3f) { dx = p.vx / raw; dy = p.vy / raw; }
+            else { dx = -std::sin(p.h); dy = std::cos(p.h); }
+            const float ahead = (sp * 1.2f > 4.0f) ? sp * 1.2f : 4.0f;
+            tx += dx * ahead;
+            ty += dy * ahead;
+        }
+        // Whether or not the task could be given, do not retry every frame.
+        CallGoToPoint(a.ped, want != 0 ? want : kPedMoveWalk, tx, ty, p.z);
+        a.moveState = want;
+        a.lastTaskMs = now;
+    }
+
+    // ---- damage done to this avatar by OUR game (item 5) ------------------
+    float hp = 0.0f, ar = 0.0f;
+    if (ReadPedHealth(a.ped, &hp, &ar)) {
+        const float hpDrop = a.lastKnownHealth - hp;
+        const float arDrop = a.lastKnownArmour - ar;
+        if (hpDrop > kDamageEpsilon || arDrop > kDamageEpsilon) {
+            DamageOut d{id, hpDrop > 0.0f ? hpDrop : 0.0f, arDrop > 0.0f ? arDrop : 0.0f};
+            std::lock_guard<std::mutex> lock(m_outMutex);
+            if (m_damageOut.size() < 256) m_damageOut.push_back(d);
+        }
+        a.lastKnownHealth = hp;
+        a.lastKnownArmour = ar;
+    }
+}
+
+// ---- spawning (unchanged behaviour) ----------------------------------------
+
+CPed* RemotePedManager::SpawnPed(const proto::PlayerState& state) {
+    PedJob job{ResolveRemotePedModel(state.pedModel), state.x, state.y, state.z, nullptr};
+    if (MainThreadDispatch::IsMainThread()) {
+        PedJobFn(&job);
+    } else if (MainThreadDispatch::Active()) {
+        if (!MainThreadDispatch::RunBlocking(PedJobFn, &job, kMainThreadTimeoutMs)) return nullptr;
+    } else {
+        AllThreadsSuspendGuard suspendGuard;
+        PedJobFn(&job);
+    }
+    if (!job.result) {
+        log::Error("RemotePedManager: AddPed returned null (or crashed and was caught) for player %u",
+                   state.playerId);
         return nullptr;
     }
-
     log::Info("RemotePedManager: spawned ped for player %u at %.3f %.3f %.3f",
               state.playerId, state.x, state.y, state.z);
-    return ped;
+    return job.result;
 }
 
 CVehicle* RemotePedManager::SpawnVehicle(const proto::PlayerState& state) {
-    CVehicle* veh = nullptr;
-
-    // 2026-11-27, real-world finding: unlike SpawnPed above, this call does
-    // NOT wrap AllThreadsSuspendGuard around CreateCarForScript_RGL anymore.
-    // A real in-game test (FakePlayer's automatic test cycle, phase 3 "IN
-    // VEHICLE") reproduced a hang - the whole game froze and then had to be
-    // force-closed - every time this phase ran with the guard in place,
-    // right at vehicle creation. That matches a classic deadlock, not the
-    // original race: CreateCarForScript almost certainly needs to pump
-    // CStreaming (the game's background model/collision loader thread) to
-    // finish bringing the vehicle's resources in, and AllThreadsSuspendGuard
-    // had suspended that very thread for the whole duration of this call -
-    // so the call waits forever for a thread that can never run again until
-    // this function returns, which it can't do until that thread runs. This
-    // is a guaranteed deadlock for any vehicle that needs streaming, not the
-    // rare "mid-allocation" hang disclosed for peds in MainThreadGuard.h.
-    //
-    // Also worth noting: the ORIGINAL 100%-reproducible crash this project
-    // fixed was only ever confirmed for ped spawn (AddPed_RGL) via real
-    // testing - vehicle spawn was never actually shown to have the same
-    // race in the first place. Suspending all threads here was added
-    // symmetrically "to be safe," but that assumption turned out to make
-    // things strictly worse for vehicles. So for now: SpawnVehicle keeps
-    // the __try/__except (TryCreateCarForScript_RGL, below) - which still
-    // turns a genuine access-violation crash into a caught nullptr, with no
-    // thread-suspension cost at all - but does NOT suspend any other
-    // threads around the call.
-    //
-    // This does leave the original race (if it even exists here) formally
-    // unaddressed for vehicles. If real testing ever shows vehicle spawn
-    // crashing (not hanging) the same way ped spawn once did, that would
-    // need a narrower fix scoped to just the pool-insert step inside
-    // CreateCarForScript - not a blanket suspend-every-thread around the
-    // whole call, since that call can block on streaming.
-    // Fix (2026-11-28): request + wait for the model BEFORE creating the
-    // vehicle - see GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment
-    // for the full root-cause writeup. Without this, CreateCarForScript_RGL
-    // silently takes its own internal "model not loaded" fallback branch and
-    // still returns a non-null vehicle pointer - the old symptom was never a
-    // crash or an error, just an invisible vehicle. A timeout here is not
-    // treated as fatal: we still attempt creation (same as before this fix),
-    // just with an error logged so a real streaming failure is visible
-    // instead of silently producing another invisible vehicle.
-    // Recycle a parked vehicle first; never create more than kMaxVehicles
-    // (they cannot be deleted again).
-    veh = AcquireParkedVehicle(state.vehicleModel);
+    CVehicle* veh = AcquireParkedVehicle(state.vehicleModel);
     if (veh) {
         log::Info("RemotePedManager: reusing a parked vehicle for player %u (model %d)",
                   state.playerId, state.vehicleModel);
         return veh;
     }
-    if (m_createdVehicles >= kMaxVehicles) {
-        return nullptr; // budget used up; the avatar stays hidden until one is parked
-    }
+    if (m_createdVehicles >= kMaxVehicles) return nullptr;
 
     VehicleJob vjob{state.vehicleModel, state.x, state.y, state.z, 0u, state.vehicleModel, false, nullptr};
-    if (MainThreadDispatch::Active()) {
-        // On the game thread we must not sleep (it would stall streaming);
-        // we just use whatever is resident right now.
+    if (MainThreadDispatch::IsMainThread()) {
+        vjob.waitMs = 0; // never sleep on the game thread
+        VehicleJobFn(&vjob);
+    } else if (MainThreadDispatch::Active()) {
         vjob.waitMs = 0;
-        if (!MainThreadDispatch::RunBlocking(VehicleJobFn, &vjob, kMainThreadTimeoutMs)) {
-            return nullptr;
-        }
+        if (!MainThreadDispatch::RunBlocking(VehicleJobFn, &vjob, kMainThreadTimeoutMs)) return nullptr;
     } else {
         vjob.waitMs = 150;
         VehicleJobFn(&vjob);
     }
     veh = vjob.result;
-    const int spawnModel = vjob.model;
-    const bool substituted = vjob.substituted;
-    if (substituted) {
-        log::Info("RemotePedManager: model %d is not resident - spawning loaded "
-                  "model %d for player %u instead so the vehicle is visible",
-                  state.vehicleModel, spawnModel, state.playerId);
-    } else if (!IsVehicleModelLoadedNow(spawnModel)) {
-        log::Error("RemotePedManager: model %d not resident and no loaded "
-                   "substitute found for player %u - vehicle may be invisible",
-                   state.vehicleModel, state.playerId);
+    if (vjob.substituted) {
+        log::Info("RemotePedManager: model %d is not resident - spawning loaded model %d for player %u instead",
+                  state.vehicleModel, vjob.model, state.playerId);
     }
-
     if (!veh) {
-        log::Error("RemotePedManager: CreateCarForScript returned null (or "
-                   "crashed and was caught) for player %u - fingerprint "
-                   "mismatch, invalid model %d, or the game itself refused",
+        log::Error("RemotePedManager: CreateCarForScript returned null for player %u (model %d)",
                    state.playerId, state.vehicleModel);
         return nullptr;
     }
-
     ++m_createdVehicles;
-    log::Info("RemotePedManager: spawned vehicle (model %d) for player %u at %.3f %.3f %.3f",
-              spawnModel, state.playerId, state.x, state.y, state.z);
+    log::Info("RemotePedManager: spawned vehicle (model %d) for player %u", vjob.model, state.playerId);
     return veh;
 }
 
 bool RemotePedManager::SpawnStandaloneVehicle(int32_t modelId, float x, float y, float z) {
-    // 2026-11-27, found during the first real in-game test of the store:
-    // several vehicle purchases made back-to-back (while standing still)
-    // all spawned at the exact same point and piled on top of each other -
-    // easy to mistake for "nothing happened" since they're indistinguishable
-    // at a glance and the game's own collision response can shove them off
-    // in unpredictable directions. Spreading repeated calls around a small
-    // circle keeps each one visible and separable. This is purely cosmetic
-    // spacing, not game-state - resets to the same sequence each time the
-    // plugin (re)loads, which is fine for what it's for.
+    // Store delivery. Spread repeated purchases around a small circle so they
+    // do not pile up on one spot (see git history for the full write-up).
     static int s_spawnIndex = 0;
     const int index = s_spawnIndex++;
     constexpr float kSpawnRadius = 4.0f;
-    const float angle = static_cast<float>(index) * 2.39996323f; // golden-angle spacing
+    const float angle = static_cast<float>(index) * 2.39996323f;
     const float offsetX = kSpawnRadius * std::cos(angle);
     const float offsetY = kSpawnRadius * std::sin(angle);
 
-    // Fix (2026-11-28): same request+wait as SpawnVehicle() above - see
-    // GameAddrs.h's "THE INVISIBLE VEHICLE/WEAPON FIX" comment. This is the
-    // path a store/shop purchase actually goes through, i.e. this is the fix
-    // for the originally-reported "buy a car, it's invisible" bug.
-    //
-    // Fix (2026-11-29): raised the wait from the default 2000ms to 15000ms,
-    // specifically for this standalone/purchase path. Real-world finding
-    // testing the custom "Ferrari FXX-K Evo" vehicle mod (replacing model
-    // 503, "Hotring Racer B" - see docs/MEMORY.md item 9 and its "Update
-    // (2026-11-29)" follow-ups): the model consistently failed to report
-    // loaded within the old 2000ms window and the vehicle never spawned at
-    // all, even after the replacement TXD was shrunk ~16x (10MB -> ~610KB)
-    // and an unusual embedded "Collision Model" clump extension was removed
-    // from the DFF - neither change made any difference, which rules out
-    // both texture size and that extension as the cause. The one variable
-    // that was NOT (and, without proper mesh-decimation tooling, could not
-    // safely be) reduced is the replacement DFF's geometry complexity: its
-    // two Geometry structs are roughly 118KB and 514KB vs. a vanilla
-    // Hotring Racer B whose ENTIRE file (frames+geometry+materials+
-    // collision combined) was only ~224KB - i.e. a detailed, "mobile game"-
-    // sourced mesh is doing meaningfully more real work (vertex/index
-    // buffer creation on the main thread) to finish streaming in than any
-    // vanilla SA vehicle. 15000ms is a generous, safe upper bound for that
-    // one-time load (it only affects the few hundred milliseconds right
-    // after a purchase, never a per-frame cost); it does not change
-    // SpawnVehicle()'s default above, since that path hasn't shown this
-    // problem for ordinary (vanilla-sized) vehicles other players are
-    // driving.
     if (!RequestAndWaitForModel(modelId, 15000)) {
-        log::Error("RemotePedManager: model %d did not report loaded in time "
-                   "before standalone vehicle creation - continuing anyway, "
-                   "vehicle may be invisible", modelId);
+        log::Error("RemotePedManager: model %d did not report loaded in time before standalone "
+                   "vehicle creation - continuing anyway, vehicle may be invisible", modelId);
     }
-
-    // 2026-11-29 diagnostic (temporary): Ghidra decompile of CreateCarForScript_RGL
-    // (0x00432000) shows its FIRST instruction is its own fresh call to
-    // HasModelLoaded_RGL(modelId) - it does NOT trust/reuse the result from
-    // RequestAndWaitForModel() above. If that fresh check is false, it takes a
-    // different internal branch (through a heavily obfuscated/virtualized helper)
-    // that never allocates the 0x7e8-byte vehicle object - i.e. it can return
-    // null for a reason that has nothing to do with the DFF/TXD content itself,
-    // simply because the model slot still isn't "loaded" from the engine's point
-    // of view at this exact moment. Logging the fresh value here tells us, for
-    // the very next failing test, whether our custom model is really loaded by
-    // this point or not - which narrows the whole investigation to either
-    // "streaming/loading never completes for our content" (if false) or "it IS
-    // loaded and CreateCarForScript_RGL still fails on loaded content" (if true).
-    {
-        using HasModelLoadedFn = unsigned char(__cdecl*)(int);
-        auto hasLoadedFn = reinterpret_cast<HasModelLoadedFn>(kAddr_HasModelLoaded_RGL);
-        unsigned char freshLoaded = 0;
-        __try {
-            freshLoaded = hasLoadedFn(modelId);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            freshLoaded = 0xFF; // sentinel: the check itself crashed
-        }
-        log::Info("RemotePedManager: [DIAG] fresh HasModelLoaded_RGL(%d) = %d "
-                   "right before CreateCarForScript_RGL call", modelId, (int)freshLoaded);
-    }
-
-    CVehicle* veh = TryCreateCarForScript_RGL(modelId, CVector(x + offsetX, y + offsetY, z),
-                                               /*doMissionCleanup=*/0);
+    CVehicle* veh = TryCreateCarForScript_RGL(modelId, CVector(x + offsetX, y + offsetY, z), 0);
     if (!veh) {
-        log::Error("RemotePedManager: SpawnStandaloneVehicle failed (model %d at "
-                   "%.3f %.3f %.3f) - fingerprint mismatch, invalid model, or the "
-                   "game itself refused",
+        log::Error("RemotePedManager: SpawnStandaloneVehicle failed (model %d at %.3f %.3f %.3f)",
                    modelId, x, y, z);
         return false;
     }
@@ -593,282 +1046,13 @@ bool RemotePedManager::SpawnStandaloneVehicle(int32_t modelId, float x, float y,
     return true;
 }
 
-void RemotePedManager::RetirePed(CPed* ped) {
-    if (!ped) return;
-    __try {
-        ped->m_fHealth = 0.0f;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Already gone one way or another - nothing more to do.
-    }
-}
-
-// 2026-11-27, user feedback after the FakePlayer auto-test cycle: switching
-// a remote player's representation from an on-foot ped to a vehicle used
-// RetirePed() (health = 0) and looked, every single time, exactly like the
-// ped dying - ragdoll/death animation - right before the car appeared
-// ("می‌چرخه می‌میره" - "it circles, it dies"). That is a fair complaint:
-// entering a car is not the same event as a player disconnecting, so it
-// should not look like one.
-//
-// HideOldPed() does the SAME two field writes RetirePed()/Tick() already do
-// elsewhere in this file (CPed::GetPosition() and CPed::m_fHealth - no new
-// game address of any kind), just combined and reordered: move the ped deep
-// underground FIRST, then kill it. By the time the health write triggers
-// the game's own death/ragdoll animation, the ped is already invisible
-// underground, so nothing is seen to die - but the game's own per-frame
-// corpse-cleanup logic still eventually reclaims the pool slot, exactly as
-// it would have under plain RetirePed(). This is strictly an improvement
-// over RetirePed() for this one case (switching to a vehicle); RetirePed()
-// itself is unchanged and still used as-is for an actual disconnect
-// (MarkDisconnected), where showing the avatar going down IS a reasonable
-// way to represent "this player just left".
-void RemotePedManager::HideOldPed(CPed* ped) {
-    if (!ped) return;
-    __try {
-        CVector& pos = ped->GetPosition();
-        pos.z -= 1000.0f;
-        ped->m_fHealth = 0.0f;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Already gone one way or another - nothing more to do.
-    }
-}
-
-void RemotePedManager::OnNetworkUpdate(const proto::PlayerState& state) {
-    RemoteAvatar& avatar = m_avatars[state.playerId]; // default-constructed on first sight
-    const bool wantsVehicle = state.vehicleModel >= 0;
-    const unsigned long long now = NowMs();
-
-    if (!avatar.ped && !avatar.vehicle) {
-        // Not (yet) a game entity: keep only where they are (cheap), and
-        // create one only if they are close enough and the budget allows.
-        ResetInterpolation(avatar, state.x, state.y, state.z, state.headingRad, now);
-        if (!ShouldMaterialize(state, now)) return;
-    }
-
-    if (wantsVehicle) {
-        // Switched (or newly joined) into a vehicle: hide any on-foot ped
-        // first so we never show both at once. Uses HideOldPed() (teleport
-        // underground, then kill), not RetirePed() - see HideOldPed's own
-        // comment above for why: RetirePed() alone made every vehicle entry
-        // look like the ped dying in place.
-        if (avatar.ped) {
-            HideOldPed(avatar.ped);
-            avatar.ped = nullptr;
-        }
-
-        // Spawn a new vehicle if we don't have one yet, or if the player
-        // switched to a different vehicle model (e.g. got into a different
-        // car) - we have no "change model in place" address, so a model
-        // change means a fresh spawn; the old vehicle is left parked, same
-        // as the on-foot transition described in RemotePeds.h.
-        if (!avatar.vehicle || avatar.vehicleModel != state.vehicleModel) {
-            if (avatar.vehicle) {
-                ParkVehicle(avatar.vehicle, avatar.vehicleModel);
-                avatar.vehicle = nullptr;
-            }
-            avatar.vehicle = SpawnVehicle(state);
-            avatar.vehicleModel = state.vehicleModel;
-            ResetInterpolation(avatar, state.x, state.y, state.z, state.headingRad, now);
-            return;
-        }
-
-        // Already have the right vehicle - record this as the next
-        // interpolation target; Tick() blends towards it over time instead
-        // of snapping straight there (see the movement-smoothing note in
-        // RemotePeds.h). No heading write is attempted for vehicles, same
-        // as before this change - there is no known vehicle-equivalent of
-        // CPed::m_fHeadingCurrent to even try.
-        avatar.fromX = avatar.toX; avatar.fromY = avatar.toY; avatar.fromZ = avatar.toZ;
-        avatar.fromHeading = avatar.toHeading;
-        avatar.fromTimeMs = avatar.toTimeMs;
-        avatar.toX = state.x; avatar.toY = state.y; avatar.toZ = state.z;
-        avatar.toHeading = state.headingRad;
-        avatar.toTimeMs = now;
-        return;
-    }
-
-    // On foot.
-    if (avatar.vehicle) {
-        // Switched out of the vehicle: recycle it (parked out of sight, reused
-        // later) and fall through to spawn a fresh ped below.
-        ParkVehicle(avatar.vehicle, avatar.vehicleModel);
-        avatar.vehicle = nullptr;
-        avatar.vehicleModel = -1;
-    }
-
-    if (!avatar.ped) {
-        avatar.ped = SpawnPed(state);
-        ResetInterpolation(avatar, state.x, state.y, state.z, state.headingRad, now);
-
-        if (avatar.ped) {
-            // Apply the sender's real health/armour immediately rather than
-            // leaving the freshly-spawned ped at whatever default the game
-            // itself gives a new CPed (observed ~100/0) until the *next*
-            // PlayerState arrives. This also gives item 5's damage-drop
-            // baseline (lastKnownHealth/Armour) a correct starting value
-            // from the very first Tick(), instead of possibly misreading
-            // "spawned at 100, sender says 60" as 40 points of locally-
-            // caused damage that never actually happened.
-            __try {
-                avatar.ped->m_fHealth = state.health;
-                avatar.ped->m_fArmour = state.armour;
-                avatar.lastKnownHealth = state.health;
-                avatar.lastKnownArmour = state.armour;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                log::Error("RemotePedManager: stale ped pointer for player %u right after spawn - will respawn", state.playerId);
-                avatar.ped = nullptr;
-            }
-        }
-        return;
-    }
-
-    // Already spawned: record this as the next interpolation target (see
-    // above) and apply health/armour immediately - those are not jittery in
-    // the same way continuous movement is, so there is no need to smooth
-    // them, just write them straight through as before.
-    avatar.fromX = avatar.toX; avatar.fromY = avatar.toY; avatar.fromZ = avatar.toZ;
-    avatar.fromHeading = avatar.toHeading;
-    avatar.fromTimeMs = avatar.toTimeMs;
-    avatar.toX = state.x; avatar.toY = state.y; avatar.toZ = state.z;
-    avatar.toHeading = state.headingRad;
-    avatar.toTimeMs = now;
-
-    __try {
-        avatar.ped->m_fHealth = state.health;
-        avatar.ped->m_fArmour = state.armour;
-        // This is the authoritative truth from the real owning client - reset
-        // item 5's drop-detection baseline to match exactly, so nothing about
-        // this write itself (nor any drift Tick() hasn't reported yet) gets
-        // misread as a fresh drop on the next Tick().
-        avatar.lastKnownHealth = state.health;
-        avatar.lastKnownArmour = state.armour;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // The ped pointer we cached may have been freed/recycled by the game
-        // itself (e.g. it died some other way, or the pool slot was reused).
-        // Forget it so the next PlayerState spawns a fresh one instead of
-        // repeatedly faulting on a dangling pointer.
-        log::Error("RemotePedManager: stale ped pointer for player %u - will respawn", state.playerId);
-        avatar.ped = nullptr;
-    }
-}
-
-void RemotePedManager::Tick() {
-    const unsigned long long now = NowMs();
-
-    Rebalance(now);
-    MaintainParkedVehicles();
-
-    for (auto it = m_avatars.begin(); it != m_avatars.end(); ++it) {
-        RemoteAvatar& avatar = it->second;
-        if (!avatar.ped && !avatar.vehicle) continue;
-
-        // Blend factor across [fromTimeMs, toTimeMs]. duration == 0 (right
-        // after a fresh spawn/switch, see ResetInterpolation) means t stays
-        // at its default 1.0 - render the target exactly, nothing to blend
-        // from yet.
-        float t = 1.0f;
-        if (avatar.toTimeMs > avatar.fromTimeMs) {
-            const unsigned long long duration = avatar.toTimeMs - avatar.fromTimeMs;
-            const unsigned long long elapsed = (now > avatar.fromTimeMs) ? (now - avatar.fromTimeMs) : 0;
-            t = static_cast<float>(elapsed) / static_cast<float>(duration);
-            // Allow a little overshoot (mild extrapolation) when the next
-            // network update is running late, so motion doesn't visibly
-            // freeze the instant one packet is overdue; clamp hard past
-            // that so a real stall (lag spike, disconnect-in-progress)
-            // doesn't fling the avatar off into the distance.
-            if (t < 0.0f) t = 0.0f;
-            if (t > 1.5f) t = 1.5f;
-        }
-
-        const float x = avatar.fromX + (avatar.toX - avatar.fromX) * t;
-        const float y = avatar.fromY + (avatar.toY - avatar.fromY) * t;
-        const float z = avatar.fromZ + (avatar.toZ - avatar.fromZ) * t;
-        const float headingDelta = NormalizeAngleDelta(avatar.toHeading - avatar.fromHeading);
-        const float heading = avatar.fromHeading + headingDelta * t;
-
-        if (avatar.vehicle) {
-            __try {
-                avatar.vehicle->GetPosition() = CVector(x, y, z);
-                // CPlaceable::SetHeading rewrites the rotation matrix itself
-                // (via CMatrix::SetRotateZOnly) - unlike the old
-                // ped-only m_fHeadingCurrent write, this is what the game
-                // actually renders, and it works for a vehicle for the same
-                // reason it works for a ped: CPlaceable sits at object
-                // offset 0 in both (see GameAddrs.h). This removes the
-                // "vehicle may not visually point the right way" limitation
-                // noted in RGL_COMPAT_NOTES.md.
-                SetHeading_RGL(avatar.vehicle, heading);
-                if (!KeepVehicleCalm(avatar.vehicle)) {
-                    log::Error("RemotePedManager: stale vehicle pointer for player %u during Tick - will respawn", it->first);
-                    avatar.vehicle = nullptr;
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                log::Error("RemotePedManager: stale vehicle pointer for player %u during Tick - will respawn", it->first);
-                avatar.vehicle = nullptr;
-            }
-        } else if (avatar.ped) {
-            __try {
-                avatar.ped->GetPosition() = CVector(x, y, z);
-                // Real rotation (see above), not just the inert
-                // m_fHeadingCurrent field - this removes the "ped may not
-                // visually face the right direction yet" limitation noted
-                // in RGL_COMPAT_NOTES.md. m_fHeadingCurrent is also still
-                // kept in sync so the game's own AI heading-blend logic
-                // (which reads it elsewhere) doesn't fight the next
-                // SetHeading call by trying to blend away from a stale
-                // value.
-                SetHeading_RGL(avatar.ped, heading);
-                avatar.ped->m_fHeadingCurrent = heading;
-
-                // Item 5 ("weapon/damage sync", 2026-11-27) - see the class
-                // comment in RemotePeds.h for the full design. This reads the
-                // exact same m_fHealth/m_fArmour fields already written just
-                // above/in OnNetworkUpdate, so it adds no new game-memory
-                // access of any kind, only a comparison against our own last
-                // recorded baseline.
-                const float currentHealth = avatar.ped->m_fHealth;
-                const float currentArmour = avatar.ped->m_fArmour;
-                const float healthDrop = avatar.lastKnownHealth - currentHealth;
-                const float armourDrop = avatar.lastKnownArmour - currentArmour;
-                if ((healthDrop > kDamageEpsilon || armourDrop > kDamageEpsilon) && m_damageDetectedCallback) {
-                    m_damageDetectedCallback(it->first,
-                                              healthDrop > 0.0f ? healthDrop : 0.0f,
-                                              armourDrop > 0.0f ? armourDrop : 0.0f);
-                }
-                // Always re-baseline to what we just observed - whether or
-                // not a callback is wired up, and whether the change was a
-                // drop (damage, now reported above) or a rise (e.g. a
-                // pickup/script effect on their machine, which this
-                // deliberately does not sync - see the class comment).
-                avatar.lastKnownHealth = currentHealth;
-                avatar.lastKnownArmour = currentArmour;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                log::Error("RemotePedManager: stale ped pointer for player %u during Tick - will respawn", it->first);
-                avatar.ped = nullptr;
-            }
-        }
-    }
-}
-
-void RemotePedManager::SetLocalPosition(float x, float y, bool valid) {
-    m_localX = x;
-    m_localY = y;
-    m_haveLocal = valid;
-    // The game's pools/streaming are only trustworthy once the local player
-    // exists in the world. Remember when that first became true.
-    if (valid && m_firstValidMs == 0) m_firstValidMs = NowMs();
-    if (!valid) m_firstValidMs = 0; // loading screen / new game: pause spawning again
-}
+// ---- budget / streaming ----------------------------------------------------
 
 bool RemotePedManager::ShouldMaterialize(const proto::PlayerState& s, unsigned long long now) {
-    // Never touch the game's pools while it is still loading (this is what
-    // crashed instantly at start-up when the bots were already online).
     if (!m_haveLocal || m_firstValidMs == 0 || now - m_firstValidMs < kSpawnGraceMs) return false;
-    if (m_haveLocal) {
-        const float dx = s.x - m_localX;
-        const float dy = s.y - m_localY;
-        if (dx * dx + dy * dy > kStreamInRadius * kStreamInRadius) return false;
-    }
+    const float dx = s.x - m_localX;
+    const float dy = s.y - m_localY;
+    if (dx * dx + dy * dy > kStreamInRadius * kStreamInRadius) return false;
     if (now - m_lastSpawnMs < kMinSpawnGapMs) return false;
 
     int alive = 0;
@@ -892,10 +1076,13 @@ void RemotePedManager::ParkVehicle(CVehicle* v, int model) {
 
 CVehicle* RemotePedManager::AcquireParkedVehicle(int model) {
     if (m_freeVehicles.empty()) return nullptr;
-    size_t pick = m_freeVehicles.size() - 1; // default: most recently parked
+    size_t pick = m_freeVehicles.size();
     for (size_t i = 0; i < m_freeVehicles.size(); ++i) {
+        if (VehicleHasDriver(m_freeVehicles[i].vehicle)) continue; // someone still inside
+        if (pick == m_freeVehicles.size()) pick = i;
         if (m_freeVehicles[i].model == model) { pick = i; break; }
     }
+    if (pick == m_freeVehicles.size()) return nullptr;
     CVehicle* v = m_freeVehicles[pick].vehicle;
     m_freeVehicles.erase(m_freeVehicles.begin() + static_cast<std::ptrdiff_t>(pick));
     return v;
@@ -906,7 +1093,7 @@ void RemotePedManager::MaintainParkedVehicles() {
         if (PlaceParkedVehicle(m_freeVehicles[i].vehicle, m_localX, m_localY)) {
             ++i;
         } else {
-            m_freeVehicles.erase(m_freeVehicles.begin() + static_cast<std::ptrdiff_t>(i)); // stale pointer
+            m_freeVehicles.erase(m_freeVehicles.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
 }
@@ -920,39 +1107,13 @@ void RemotePedManager::Rebalance(unsigned long long now) {
     for (auto& kv : m_avatars) {
         RemoteAvatar& a = kv.second;
         if (!a.ped && !a.vehicle) continue;
-        const float dx = a.toX - m_localX;
-        const float dy = a.toY - m_localY;
+        if (a.snaps.empty()) continue;
+        const Snap& s = a.snaps.back();
+        const float dx = s.x - m_localX;
+        const float dy = s.y - m_localY;
         if (dx * dx + dy * dy <= out2) continue;
-        // Out of range: free the game entity, keep only the record.
-        if (a.ped) {
-            HideOldPed(a.ped);
-            a.ped = nullptr;
-        }
-        if (a.vehicle) {
-            ParkVehicle(a.vehicle, a.vehicleModel);
-            a.vehicle = nullptr;
-            a.vehicleModel = -1;
-        }
+        ReleaseEntities(a, /*playDeath=*/false);
     }
-}
-
-void RemotePedManager::SetDamageDetectedCallback(std::function<void(uint32_t, float, float)> cb) {
-    m_damageDetectedCallback = std::move(cb);
-}
-
-void RemotePedManager::MarkDisconnected(uint32_t playerId) {
-    auto it = m_avatars.find(playerId);
-    if (it == m_avatars.end()) return;
-
-    if (it->second.ped) {
-        RetirePed(it->second.ped);
-        log::Info("RemotePedManager: player %u disconnected, ped left to the game's own death/cleanup logic", playerId);
-    } else if (it->second.vehicle) {
-        ParkVehicle(it->second.vehicle, it->second.vehicleModel);
-        log::Info("RemotePedManager: player %u disconnected while driving - vehicle recycled", playerId);
-    }
-
-    m_avatars.erase(it);
 }
 
 } // namespace ao

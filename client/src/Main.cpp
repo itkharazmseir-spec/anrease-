@@ -128,9 +128,10 @@ ao::NetworkClient    g_network;
 ao::Overlay          g_overlay;
 ao::RemotePedManager g_remotePeds;
 
-constexpr DWORD kPollIntervalMs    = 50;    // local player snapshot refresh rate
+constexpr DWORD kPollIntervalMs    = 25;    // local player snapshot refresh rate (2026-12-22: was 50)
 constexpr DWORD kLogIntervalMs     = 5000;  // unchanged from the original design
-constexpr DWORD kNetSendIntervalMs = 100;   // ~10 Hz PlayerState updates to the server
+constexpr DWORD kNetSendIntervalMs = 50;    // ~20 Hz PlayerState updates (2026-12-22: was 100 = 10 Hz,
+                                            // too sparse for smooth remote movement)
 constexpr DWORD kOverlaySyncMs     = 250;   // player-list/status refresh rate for the HUD
 
 DWORD WINAPI PollThreadProc(LPVOID) {
@@ -154,12 +155,11 @@ DWORD WINAPI PollThreadProc(LPVOID) {
         g_localPlayer.Update();
         g_network.Poll();
 
-        // Unconditional, every loop iteration (every kPollIntervalMs = 50ms)
-        // rather than gated behind one of the interval counters below: this
-        // is what actually blends each remote avatar towards its latest
-        // network keyframe, so it needs to run far more often than new
-        // keyframes arrive (every kNetSendIntervalMs = 100ms) to produce
-        // smooth motion instead of a visible step every other tick.
+        // Delivers damage detected on remote avatars to the network layer
+        // (this thread) and, only if the main-thread hook is not running,
+        // does the remote-player frame update from here as a fallback.
+        // Normally remote players are moved every frame by
+        // RemotePedManager::FrameUpdate on the game's own thread.
         g_remotePeds.Tick();
 
         const auto& s = g_localPlayer.Snapshot();
@@ -406,9 +406,15 @@ public:
         g_network.Connect(netCfg.serverIp, netCfg.serverPort, netCfg.playerName,
                            netCfg.accountUser, netCfg.accountPassword);
 
+        // 2026-12-22: remote players are moved once per FRAME on the game's
+        // own thread (see RemotePeds.h), not every 50 ms from the poll thread.
+        ao::MainThreadDispatch::SetFrameCallback([]() { g_remotePeds.FrameUpdate(); });
         if (ao::MainThreadDispatch::Install()) {
-            ao::log::Info("main-thread dispatch installed (PeekMessageA import hook): ped/vehicle "
-                          "spawns will run on the game's own thread");
+            ao::log::Info("main-thread dispatch installed (PeekMessageA import hook): remote "
+                          "players are spawned and moved on the game's own thread, every frame");
+            ao::log::Info("remote driver seat: %s, remote walking animation: %s",
+                          ao::VerifyCarSeatFingerprints() ? "enabled" : "DISABLED (fingerprint mismatch)",
+                          ao::VerifyWalkTaskFingerprints() ? "enabled" : "DISABLED (fingerprint mismatch)");
         } else {
             ao::log::Error("main-thread dispatch NOT installed - falling back to suspending all "
                            "threads around spawns (less safe)");
