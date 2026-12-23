@@ -187,6 +187,7 @@ void LocalPlayer::Update() {
         s.health     = ped->m_fHealth;
         s.armour     = ped->m_fArmour;
         s.pedModel   = ped->m_nModelIndex;
+        s.interior   = ped->m_nAreaCode; // plugin-sdk field offset 0x2F, no address needed
 
         CVehicle* veh = (ped->bInVehicle && ped->m_pVehicle) ? ped->m_pVehicle : nullptr;
         const CVector& pos = veh ? veh->GetPosition() : ped->GetPosition();

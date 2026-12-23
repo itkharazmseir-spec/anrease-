@@ -56,7 +56,7 @@ public:
     // --- network/polling thread -------------------------------------------
     void OnNetworkUpdate(const proto::PlayerState& state);
     void MarkDisconnected(uint32_t playerId);
-    void SetLocalPosition(float x, float y, bool valid);
+    void SetLocalPosition(float x, float y, bool valid, int area = 0);
     // Call every poll-loop iteration: reports detected damage through the
     // callback (on this thread, so the network layer is only used from here)
     // and, only if the main-thread hook is not running, does the frame work.
@@ -74,9 +74,17 @@ private:
         int    veh;
     };
 
+    struct Pose {
+        float x, y, z, h;
+        float vx, vy, vz;
+        float hr; // heading rate, rad/s
+    };
+
     struct ParkedVehicle {
         CVehicle* vehicle = nullptr;
         int       model   = -1;
+        unsigned long long since = 0;  // when it was left
+        bool      inPlace = true;      // still standing where its driver left it
     };
 
     struct RemoteAvatar {
@@ -102,9 +110,25 @@ private:
         double   delayCur = -1.0;         // smoothed interpolation delay
         double   lastRenderT = 0.0;       // render time never goes backwards
 
-        // authoritative values from the newest packet
+        // authoritative values from the newest packet (health/armour are
+        // reduced locally by damage we report, until the server answers)
         float health = 100.0f, armour = 0.0f;
+        float healthNet = 100.0f;         // exactly what the server last said
         float lastKnownHealth = 100.0f, lastKnownArmour = 0.0f;
+        bool  pedDead = false;            // ped killed because the server said so
+
+        // ped physical reactions (2026-12-23)
+        unsigned long long recoverUntil = 0;
+        unsigned long long reactSince = 0;
+        float lastHeading = 0.0f;
+
+        // vehicle (2026-12-23)
+        int   pendingModel = -1;          // waiting for this model to stream in
+        unsigned long long pendingSince = 0;
+        unsigned long long lastRequestMs = 0;
+        bool  waitingVehicle = false;
+        bool  vehPlaced = false;
+        float ix = 0.0f, iy = 0.0f;       // PI controller integral
 
         // walking animation
         int      moveState = 0;           // 0 still, else kPedMove*
@@ -126,8 +150,10 @@ private:
 
     void   ApplyState(const proto::PlayerState& st, unsigned long long arrivalMs, unsigned long long now);
     double TimelineTime(RemoteAvatar& a, uint32_t tickMs, unsigned long long arrivalMs);
-    void   EnsureRepresentation(uint32_t id, RemoteAvatar& a, const proto::PlayerState& st);
+    void   EnsureRepresentation(uint32_t id, RemoteAvatar& a, const proto::PlayerState& st,
+                                unsigned long long now);
     void   Render(uint32_t id, RemoteAvatar& a, unsigned long long now);
+    void   RenderVehicle(uint32_t id, RemoteAvatar& a, const Pose& p, double dtMs);
     void   Disconnect(uint32_t id);
     void   ReleaseEntities(RemoteAvatar& a, bool playDeath);
 
@@ -138,8 +164,9 @@ private:
 
     bool      ShouldMaterialize(const proto::PlayerState& s, unsigned long long now);
     void      ParkVehicle(CVehicle* v, int model);
-    CVehicle* AcquireParkedVehicle(int model);
-    void      MaintainParkedVehicles();
+    CVehicle* AcquireParkedVehicle(int model, float x, float y, bool anyModel);
+    bool      HasParkedVehicle(int model) const;
+    void      MaintainParkedVehicles(unsigned long long now);
     void      Rebalance(unsigned long long now);
 
     // queues shared with the polling thread
@@ -147,6 +174,7 @@ private:
     std::vector<Inbound>   m_inbox;
     float                  m_inLocalX = 0.0f, m_inLocalY = 0.0f;
     bool                   m_inLocalValid = false;
+    int                    m_inLocalArea = 0;
     std::mutex             m_outMutex;
     std::vector<DamageOut> m_damageOut;
     std::mutex             m_frameMutex;   // one FrameUpdate at a time
@@ -156,6 +184,7 @@ private:
     int                        m_createdVehicles = 0;
     float                      m_localX = 0.0f, m_localY = 0.0f;
     bool                       m_haveLocal = false;
+    int                        m_localArea = 0;   // local player's interior (CEntity::m_nAreaCode)
     unsigned long long         m_firstValidMs = 0;
     unsigned long long         m_lastSpawnMs = 0;
     unsigned long long         m_lastRebalanceMs = 0;

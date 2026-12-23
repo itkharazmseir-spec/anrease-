@@ -163,7 +163,7 @@ DWORD WINAPI PollThreadProc(LPVOID) {
         g_remotePeds.Tick();
 
         const auto& s = g_localPlayer.Snapshot();
-        g_remotePeds.SetLocalPosition(s.x, s.y, s.valid);
+        g_remotePeds.SetLocalPosition(s.x, s.y, s.valid, s.interior);
 
         if (s.valid && !loggedSpawnPos) {
             loggedSpawnPos = true;
@@ -415,6 +415,11 @@ public:
             ao::log::Info("remote driver seat: %s, remote walking animation: %s",
                           ao::VerifyCarSeatFingerprints() ? "enabled" : "DISABLED (fingerprint mismatch)",
                           ao::VerifyWalkTaskFingerprints() ? "enabled" : "DISABLED (fingerprint mismatch)");
+            ao::log::Info("build 2026-12-23: model streaming check: %s, world re-register: %s, "
+                          "remote ped AI off: %s",
+                          ao::VerifyModelLoadStateFingerprint() ? "enabled" : "DISABLED (fingerprint mismatch)",
+                          ao::VerifyWorldFingerprints() ? "enabled" : "DISABLED (fingerprint mismatch)",
+                          ao::VerifyDecisionMakerFingerprint() ? "enabled" : "DISABLED (fingerprint mismatch)");
         } else {
             ao::log::Error("main-thread dispatch NOT installed - falling back to suspending all "
                            "threads around spawns (less safe)");

@@ -3,6 +3,7 @@
 // memory, neither of which belongs in the cross-platform client/server
 // shared headers.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <windows.h>
@@ -409,6 +410,9 @@ inline bool VerifyFindPlayerPedFingerprint() {
 // pointed-to object) against the value that means "fully loaded" -- the
 // EXACT semantics HasModelLoaded needs, independent of knowing that field's
 // real C++ name.
+// 2026-12-23: WRONG NAME - this is CModelInfo::IsBoatModel, not
+// HasModelLoaded (see IsModelLoaded_RGL below). Kept only so old code
+// still compiles; nothing calls it any more.
 constexpr std::uintptr_t kAddr_HasModelLoaded_RGL = 0x004C5AF0;
 
 // The full 11 bytes of this function (it really is this short - a thin
@@ -512,6 +516,74 @@ inline bool VerifyRequestModelFingerprint() {
 // instant it's used, the same guarantee a script's own 0247 request gets.
 constexpr int kStreamingGameRequired = 0x2;
 
+// ---------------------------------------------------------------------------
+// 2026-12-23: THE REAL "IS THIS MODEL LOADED" CHECK.
+//
+// kAddr_HasModelLoaded_RGL above is NOT HasModelLoaded. Re-checked in Ghidra
+// against CreateCarForScript_RGL's own decompile: when 0x4C5AF0 returns true
+// the function allocates 0x7E8 bytes (sizeof(CBoat)) and calls the CBoat
+// constructor (0x6F3170, whose vtable 0x8731D8 is CBoat's); when it returns
+// false it builds a CAutomobile. That is exactly 1.0's
+//     if (CModelInfo::IsBoatModel(modelId)) new CBoat(...) else new CAutomobile(...)
+// and the "+0x3C state field" seen in the live trace is
+// CVehicleModelInfo::m_nVehicleType. So every "is model N loaded?" question
+// asked so far was really "is model N a boat?" - false for every car, which
+// is why the log always said "not resident and no loaded substitute found"
+// even for the model the local player was driving, and why remote cars were
+// created unstreamed (invisible) or failed.
+//
+// The real check is a direct read of CStreaming::ms_aInfoForModel[id]
+// .m_nLoadState (1 == LOADSTATE_LOADED). 1.0 US: array 0x8E4CC0, 20-byte
+// entries, load state at +0x10. In this RGL build the whole .data block is
+// shifted by +0x2680 (the vehicle pool pointer is 0xB76B14 here vs 0xB74494
+// in 1.0, same shift), so the array is 0x8E7340 and the state byte 0x8E7350.
+// Confirmed in code, not by arithmetic alone: 39 instructions in .text read
+// `CMP byte ptr [reg*4 + 0x8E7350], 1` after `LEA reg,[id + id*4]` (id*20),
+// e.g. at 0x407FDD - the inlined HasModelLoaded the game itself uses.
+// That instruction is the fingerprint.
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kAddr_ModelLoadState_RGL = 0x008E7350;
+constexpr int            kStreamingInfoStride     = 20;
+constexpr int            kNumStreamingModels      = 26316;
+constexpr std::uintptr_t kAddr_LoadStateUseSite_RGL = 0x00407FDD;
+
+inline bool VerifyModelLoadStateFingerprint() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    // CMP byte ptr [ESI*4 + 0x008E7350], 0x01
+    static const unsigned char kExpected[8] = {0x80, 0x3C, 0xB5, 0x50, 0x73, 0x8E, 0x00, 0x01};
+    bool ok = false;
+    __try {
+        ok = std::memcmp(reinterpret_cast<const void*>(kAddr_LoadStateUseSite_RGL),
+                         kExpected, sizeof(kExpected)) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    cached = ok ? 1 : 0;
+    return ok;
+}
+
+inline bool IsModelLoaded_RGL(int modelId) {
+    if (modelId < 0 || modelId >= kNumStreamingModels) return false;
+    if (!VerifyModelLoadStateFingerprint()) return false;
+    __try {
+        return *reinterpret_cast<const volatile unsigned char*>(
+                   kAddr_ModelLoadState_RGL + static_cast<std::uintptr_t>(modelId) * kStreamingInfoStride) == 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline void RequestModel_RGL(int modelId) {
+    if (!VerifyRequestModelFingerprint()) return;
+    using RequestModelFn = void(__cdecl*)(int, int);
+    auto fn = reinterpret_cast<RequestModelFn>(kAddr_RequestModel_RGL);
+    __try {
+        fn(modelId, kStreamingGameRequired);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 // Request a model and block (polling HasModelLoaded_RGL, NOT suspending any
 // other thread - see RemotePeds.cpp's SpawnVehicle for why suspending threads
 // around anything that needs CStreaming to keep running is a deadlock, not a
@@ -524,36 +596,21 @@ constexpr int kStreamingGameRequired = 0x2;
 // 0247/0248 opcode pair would, so the native creation path takes its real
 // (not fallback/placeholder) branch.
 inline bool RequestAndWaitForModel(int modelId, unsigned timeoutMs = 2000) {
-    if (!VerifyRequestModelFingerprint() || !VerifyHasModelLoadedFingerprint()) {
+    // NOTE: only useful off the game's main thread - streaming runs on the
+    // main thread, so waiting there can never succeed (use RequestModel_RGL
+    // + IsModelLoaded_RGL across frames instead).
+    if (!VerifyRequestModelFingerprint() || !VerifyModelLoadStateFingerprint()) {
         return false;
     }
-
-    using RequestModelFn   = void(__cdecl*)(int, int);
-    using HasModelLoadedFn = unsigned char(__cdecl*)(int);
-
-    auto requestFn    = reinterpret_cast<RequestModelFn>(kAddr_RequestModel_RGL);
-    auto hasLoadedFn   = reinterpret_cast<HasModelLoadedFn>(kAddr_HasModelLoaded_RGL);
-
-    __try {
-        requestFn(modelId, kStreamingGameRequired);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-
+    if (IsModelLoaded_RGL(modelId)) return true;
+    RequestModel_RGL(modelId);
     const DWORD start = GetTickCount();
     for (;;) {
-        bool loaded = false;
-        __try {
-            loaded = hasLoadedFn(modelId) != 0;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
-        if (loaded) return true;
-
+        if (IsModelLoaded_RGL(modelId)) return true;
         if (GetTickCount() - start >= timeoutMs) {
             return false; // Gave up - caller decides whether to proceed anyway.
         }
-        Sleep(5); // Let the game's own streaming thread make progress.
+        Sleep(5); // Let the game's main loop stream it in.
     }
 }
 
@@ -646,6 +703,66 @@ inline bool VerifyWalkTaskFingerprints() {
     const bool ok = MatchCodeBytes(kAddr_GoToPointCtor_RGL, kGoTo, sizeof(kGoTo)) &&
                     MatchCodeBytes(kAddr_TaskNew_RGL, kNew, sizeof(kNew)) &&
                     MatchCodeBytes(kAddr_TaskManagerSetTask_RGL, kSet, sizeof(kSet));
+    cached = ok ? 1 : 0;
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-23: world registration, decision maker, task slots.
+//
+//  * CWorld::Add(CEntity*)    __cdecl 0x005636C0 (1.0: 0x563220). Verified by
+//    body: UpdateRW (0x59B540/0x54F3E0), UpdateRwFrame (0x532FA0),
+//    vtable[2] Add(), then AddToMovingList (0x542CA0) unless the entity is a
+//    building/dummy or has bIsStatic (flag 0x4) / bIsStaticWaitingForCollision
+//    (0x40000) set. CreateCarForScript_RGL ends with a call to it.
+//  * CWorld::Remove(CEntity*) __cdecl 0x00563720 (1.0: 0x563280): vtable[3]
+//    Remove(), then RemoveFromMovingList (0x542D00) for physicals.
+//    Why it matters: writing an entity's matrix directly does NOT move it to
+//    the world sector of its new position, and does not update its render
+//    frame. A vehicle the physics engine has put to sleep (bIsStatic, off the
+//    moving list) is then drawn/collided at the OLD place: the remote car is
+//    invisible, and the local car drives straight through it.
+//  * CPedIntelligence::SetPedDecisionMakerType(int) __thiscall 0x00601370
+//    (1.0: 0x600B50): writes +0xB4 (or +0xB8 when the ped is a group member),
+//    then special-cases type 7 (Indoors). Type 6 = PED_EMPTY ("m_empty.ped",
+//    the 7th file loaded by LoadDefaultDecisionMaker at 0x5BFE43): a ped with
+//    it ignores every event (gunshots, threats, cars coming at it, being
+//    bumped) - no fleeing, cowering or diving away. Physical responses (hit,
+//    knocked down, death) do not come from the decision maker and still play.
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kAddr_WorldAdd_RGL    = 0x005636C0;
+constexpr std::uintptr_t kAddr_WorldRemove_RGL = 0x00563720;
+constexpr std::uintptr_t kAddr_SetPedDecisionMakerType_RGL = 0x00601370;
+constexpr int kDecisionMakerPedEmpty = 6;
+
+constexpr std::ptrdiff_t kOffEntityFlags     = 0x1C;    // CEntity flag dword
+constexpr unsigned       kEntityFlagStatic   = 0x4;     // bIsStatic
+constexpr std::ptrdiff_t kOffAreaCode        = 0x2F;    // CEntity::m_nAreaCode
+constexpr std::ptrdiff_t kOffMovingList      = 0xB4;    // CPhysical::m_pMovingList
+constexpr std::ptrdiff_t kOffTaskManager     = 0x4;     // CPedIntelligence::m_TaskMgr
+constexpr int            kTaskSlotPhysicalResponse = 0; // m_aPrimaryTasks[0]
+constexpr int            kTaskSlotEventTemp        = 1;
+constexpr int            kTaskSlotEventNonTemp     = 2;
+
+inline bool VerifyWorldFingerprints() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    static const unsigned char kAdd[] = {0x56, 0x8B,0x74,0x24,0x08, 0x8B,0x46,0x18, 0x85,0xC0, 0x74,0x1D,
+                                         0x8B,0x40,0x04, 0x8B,0x4E,0x14};
+    static const unsigned char kRem[] = {0x56, 0x8B,0x74,0x24,0x08, 0x8B,0x06, 0x8B,0xCE, 0xFF,0x50,0x0C,
+                                         0x8A,0x46,0x36, 0x24,0x07};
+    const bool ok = MatchCodeBytes(kAddr_WorldAdd_RGL, kAdd, sizeof(kAdd)) &&
+                    MatchCodeBytes(kAddr_WorldRemove_RGL, kRem, sizeof(kRem));
+    cached = ok ? 1 : 0;
+    return ok;
+}
+
+inline bool VerifyDecisionMakerFingerprint() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    static const unsigned char kDm[] = {0x8B,0x81,0xB4,0x00,0x00,0x00, 0x85,0xC0, 0x75,0x0C,
+                                        0x8B,0x44,0x24,0x04, 0x89,0x81,0xB8,0x00,0x00,0x00};
+    const bool ok = MatchCodeBytes(kAddr_SetPedDecisionMakerType_RGL, kDm, sizeof(kDm));
     cached = ok ? 1 : 0;
     return ok;
 }
